@@ -1970,6 +1970,26 @@ public:
     virtual bool isCoarse() const override { return true; }
 
     /**
+       @brief The coarse link field that M() applies to a single right-hand side at this location
+       (created on demand from the other location)
+     */
+    const GaugeField &getY(QudaFieldLocation location) const
+    {
+      initializeLazy(location);
+      return location == QUDA_CUDA_FIELD_LOCATION ? *Y_d : *Y_h;
+    }
+
+    /**
+       @brief The coarse clover field that M() applies to a single right-hand side at this location
+       (created on demand from the other location)
+     */
+    const GaugeField &getX(QudaFieldLocation location) const
+    {
+      initializeLazy(location);
+      return location == QUDA_CUDA_FIELD_LOCATION ? *X_d : *X_h;
+    }
+
+    /**
        @brief Apply the coarse clover operator
        @param[out] out Output field
        @param[in] in Input field
