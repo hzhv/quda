@@ -360,6 +360,11 @@ namespace quda
     get_current_communicator().comm_broadcast(data, nbytes, root);
   }
 
+  void comm_allgather(const void *send, void *recv, size_t nbytes)
+  {
+    get_current_communicator().comm_allgather(send, recv, nbytes);
+  }
+
   void comm_broadcast_global(void *data, size_t nbytes, int root)
   {
     get_default_communicator().comm_broadcast(data, nbytes, root);

@@ -800,6 +800,14 @@ namespace quda
   */
   void comm_broadcast(void *data, size_t nbytes, int root = 0);
 
+  /**
+     @brief Gather nbytes from every rank into recv on every rank, in rank order
+     @param[in] send The nbytes of this rank
+     @param[out] recv comm_size() * nbytes, the data of rank r at r * nbytes
+     @param[in] nbytes The size in bytes contributed by each rank
+  */
+  void comm_allgather(const void *send, void *recv, size_t nbytes);
+
   void comm_barrier(void);
 
   static void comm_abort_(int status);

@@ -440,6 +440,14 @@ namespace quda
   void comm_broadcast(void *data, size_t nbytes, int root = 0);
 
   /**
+     @brief Gather nbytes from every rank into recv on every rank, in rank order (present communicator)
+     @param[in] send The nbytes of this rank
+     @param[out] recv comm_size() * nbytes, the data of rank r at r * nbytes
+     @param[in] nbytes The size in bytes contributed by each rank
+  */
+  void comm_allgather(const void *send, void *recv, size_t nbytes);
+
+  /**
      @brief Multi-process barrier that applies to the present
      communicator
    */

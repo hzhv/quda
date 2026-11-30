@@ -97,6 +97,11 @@ namespace quda
 
   void Communicator::comm_broadcast(void *, size_t, int) { }
 
+  void Communicator::comm_allgather(const void *send, void *recv, size_t nbytes)
+  {
+    if (send != recv) memcpy(recv, send, nbytes);
+  }
+
   void Communicator::comm_barrier(void) { }
 
   void Communicator::comm_abort_(int status) { exit(status); }

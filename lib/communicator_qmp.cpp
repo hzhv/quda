@@ -1,3 +1,4 @@
+#include <limits>
 #include <communicator_quda.h>
 #include <mpi_comm_handle.h>
 
@@ -369,6 +370,14 @@ void Communicator::comm_broadcast(void *data, size_t nbytes, int root)
   // break out of QMP since it can only broadcast from rank 0
   MPI_CHECK(MPI_Bcast(data, (int)nbytes, MPI_BYTE, root, MPI_COMM_HANDLE));
   // QMP_CHECK(QMP_comm_broadcast(QMP_COMM_HANDLE, data, nbytes));
+}
+
+void Communicator::comm_allgather(const void *send, void *recv, size_t nbytes)
+{
+  // QMP has no allgather: use MPI, as comm_broadcast does
+  if (nbytes > static_cast<size_t>(std::numeric_limits<int>::max()))
+    errorQuda("comm_allgather of %lu bytes per rank exceeds the MPI count limit", nbytes);
+  MPI_CHECK(MPI_Allgather(send, (int)nbytes, MPI_BYTE, recv, (int)nbytes, MPI_BYTE, MPI_COMM_HANDLE));
 }
 
 void Communicator::comm_barrier(void) { QMP_CHECK(QMP_comm_barrier(QMP_COMM_HANDLE)); }

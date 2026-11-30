@@ -1,3 +1,4 @@
+#include <limits>
 #include <communicator_quda.h>
 
 #define MPI_CHECK(mpi_call)                                                                                            \
@@ -355,6 +356,13 @@ namespace quda
   void Communicator::comm_broadcast(void *data, size_t nbytes, int root)
   {
     MPI_CHECK(MPI_Bcast(data, (int)nbytes, MPI_BYTE, root, MPI_COMM_HANDLE));
+  }
+
+  void Communicator::comm_allgather(const void *send, void *recv, size_t nbytes)
+  {
+    if (nbytes > static_cast<size_t>(std::numeric_limits<int>::max()))
+      errorQuda("comm_allgather of %lu bytes per rank exceeds the MPI count limit", nbytes);
+    MPI_CHECK(MPI_Allgather(send, (int)nbytes, MPI_BYTE, recv, (int)nbytes, MPI_BYTE, MPI_COMM_HANDLE));
   }
 
   void Communicator::comm_barrier(void) { MPI_CHECK(MPI_Barrier(MPI_COMM_HANDLE)); }
