@@ -83,6 +83,13 @@ if(QUDA_DIRAC_WILSON
   quda_checkbuildtest(invert_test QUDA_BUILD_ALL_TESTS)
   install(TARGETS invert_test ${QUDA_EXCLUDE_FROM_INSTALL} DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+  if(QUDA_MULTIGRID)
+    add_executable(coarse_ilu0_test coarse_ilu0_test.cpp)
+    target_link_libraries(coarse_ilu0_test ${TEST_LIBS})
+    quda_checkbuildtest(coarse_ilu0_test QUDA_BUILD_ALL_TESTS)
+    install(TARGETS coarse_ilu0_test ${QUDA_EXCLUDE_FROM_INSTALL} DESTINATION ${CMAKE_INSTALL_BINDIR})
+  endif()
+
   add_executable(eigensolve_test eigensolve_test.cpp)
   target_link_libraries(eigensolve_test ${TEST_LIBS})
   quda_checkbuildtest(eigensolve_test QUDA_BUILD_ALL_TESTS)
