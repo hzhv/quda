@@ -71,6 +71,7 @@ namespace quda {
   // forward declarations
   class MG;
   class DiracCoarse;
+  class CoarseILU0;
 
   /**
      This struct contains all the metadata required to define the
@@ -289,6 +290,15 @@ namespace quda {
     /** The coarse grid solver - this either points at "coarse" or a solver preconditioned by "coarse" */
     Solver *coarse_solver = nullptr;
 
+    /** Block ILU(0) of the coarsest operator, the preconditioner of the coarsest GCR (coarse_solver_ilu0) */
+    CoarseILU0 *coarse_ilu0 = nullptr;
+
+    /** Rank-local block ILU(0) of this (coarse) level's operator, the preconditioner of its smoother (smoother_ilu0)
+        and of its near-null setup solver (setup_ilu0) */
+    CoarseILU0 *level_ilu0 = nullptr;
+    SolverParam *param_level_ilu0 = nullptr;
+    bool level_ilu0_keep = false; ///< the first reset after the constructor keeps it (the level operator is unchanged)
+
     /** Storage for the parameter struct for the coarse grid */
     MGParam *param_coarse = nullptr;
 
@@ -408,6 +418,16 @@ namespace quda {
        @brief Destroy the smoothers
     */
     void destroySmoother();
+
+    /**
+       @brief Create (if not there) the rank-local ILU(0) of this level's operator, for the smoother and the setup
+    */
+    void createLevelILU();
+
+    /**
+       @brief Destroy the level ILU(0), printing its statistics
+    */
+    void destroyLevelILU();
 
     /**
        @brief Create the coarse dirac operator

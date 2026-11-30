@@ -177,6 +177,10 @@ quda::mgarray<double> smoother_solver_ca_lambda_max = {};
 QudaPrecision smoother_halo_prec = QUDA_INVALID_PRECISION;
 quda::mgarray<double> smoother_tol = {};
 quda::mgarray<int> coarse_solver_maxiter = {};
+quda::mgarray<bool> mg_coarse_solver_ilu0 = {};
+quda::mgarray<bool> mg_coarse_solver_ilu0_global = {};
+quda::mgarray<bool> mg_smoother_ilu0 = {};
+quda::mgarray<bool> mg_setup_ilu0 = {};
 quda::mgarray<QudaCABasis> coarse_solver_ca_basis = {};
 quda::mgarray<int> coarse_solver_ca_basis_size = {};
 quda::mgarray<double> coarse_solver_ca_lambda_min = {};
@@ -924,6 +928,20 @@ void add_multigrid_option_group(std::shared_ptr<QUDAApp> quda_app)
     "Conservative estimate of smallest eigenvalue for Chebyshev basis CA solvers in setup of multigrid (default 0)");
   quda_app->add_mgoption(opgroup, "--mg-coarse-solver-maxiter", coarse_solver_maxiter, CLI::PositiveNumber,
                          "The coarse solver maxiter for each level (default 100)");
+  quda_app->add_mgoption(opgroup, "--mg-coarse-solver-ilu0", mg_coarse_solver_ilu0, CLI::Validator(),
+                         "Precondition the coarsest-level GCR with a block ILU(0) of the coarse operator, set on the"
+                         " coarsest level (full or even-odd coarsest solve; default false)");
+  quda_app->add_mgoption(
+    opgroup, "--mg-coarse-solver-ilu0-global", mg_coarse_solver_ilu0_global, CLI::Validator(),
+    "On several ranks, the coarse ILU(0) of the operator of all ranks on every GPU, with the"
+    " right-hand sides gathered at every application (default false: block Jacobi over the ranks)");
+  quda_app->add_mgoption(
+    opgroup, "--mg-smoother-ilu0", mg_smoother_ilu0, CLI::Validator(),
+    "Smoother of this coarse level: GCR preconditioned by the rank-local block ILU(0) of the level's"
+    " operator (default false)");
+  quda_app->add_mgoption(opgroup, "--mg-setup-ilu0", mg_setup_ilu0, CLI::Validator(),
+                         "Near-null setup solver of this coarse level: GCR preconditioned by the same rank-local ILU(0)"
+                         " (default false)");
   quda_app->add_mgoption(opgroup, "--mg-coarse-solver-tol", coarse_solver_tol, CLI::PositiveNumber,
                          "The coarse solver tolerance for each level (default 0.25, only for levels 1+)");
   quda_app->add_mgoption(opgroup, "--mg-eig", mg_eig, CLI::Validator(),

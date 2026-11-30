@@ -1,6 +1,7 @@
 #include <cstring>
 
 #include <multigrid.h>
+#include <coarse_ilu0.h>
 #include <tune_quda.h>
 #include <random_quda.h>
 #include <vector_io.h>
@@ -64,6 +65,7 @@ namespace quda
     }
 
     // in case of iterative setup with MG the coarse level may be already built
+    level_ilu0_keep = true; // the level ILU built for the setup is of the present operator
     if (!transfer) reset();
 
     popLevel();
@@ -76,6 +78,9 @@ namespace quda
 
     destroySmoother();
     destroyCoarseSolver();
+    // the operator of this level is rebuilt by the parent before every reset but the constructor's
+    if (!level_ilu0_keep) destroyLevelILU();
+    level_ilu0_keep = false;
 
     // reset the Dirac operator pointers since these may have changed
     diracResidual = param.matResidual->Expose();
@@ -270,6 +275,51 @@ namespace quda
     popLevel();
   }
 
+  void MG::createLevelILU()
+  {
+    if (level_ilu0) return;
+    pushLevel(param.level);
+    if (param.level == 0) errorQuda("the smoother / setup ILU(0) is for coarse levels, not the fine level");
+    auto full = dynamic_cast<const DiracCoarse *>(diracResidual);
+    if (!full || full->getDiracType() != QUDA_COARSE_DIRAC)
+      errorQuda("level %d ILU(0): the residual operator is not a DiracCoarse", param.level);
+    if (param.B.empty()) errorQuda("level %d ILU(0): no near-null vectors to take the field layout from", param.level);
+    param_level_ilu0 = new SolverParam(param);
+    const bool check = param.mg_global.run_verify == QUDA_BOOLEAN_TRUE;
+    level_ilu0 = new CoarseILU0(*param.matSmooth, *full, param.B[0], *param_level_ilu0, check, ilu0::Scope::local);
+    if (check) {
+      const double e = level_ilu0->verifyOperator(param.B[0]);
+      if (!(e <= 1e-5))
+        errorQuda("level %d ILU(0): assembled operator differs from DiracCoarse::M (%e)", param.level, e);
+      if (level_ilu0->pcParity() >= 0) {
+        level_ilu0->verifySchur(param.B[0]);
+        level_ilu0->verifyOrder(param.B[0]);
+      }
+      level_ilu0->verifyApply(param.B[0]);
+    }
+    logQuda(QUDA_SUMMARIZE,
+            "level %d ILU(0), rank-local block Jacobi over %d ranks: preconditioner of the smoother %s, of"
+            " the near-null setup %s\n",
+            param.level, comm_size(), param.mg_global.smoother_ilu0[param.level] == QUDA_BOOLEAN_TRUE ? "yes" : "no",
+            param.mg_global.setup_ilu0[param.level] == QUDA_BOOLEAN_TRUE ? "yes" : "no");
+    popLevel();
+  }
+
+  void MG::destroyLevelILU()
+  {
+    if (level_ilu0) {
+      pushLevel(param.level);
+      level_ilu0->printStats();
+      delete level_ilu0;
+      level_ilu0 = nullptr;
+      popLevel();
+    }
+    if (param_level_ilu0) {
+      delete param_level_ilu0;
+      param_level_ilu0 = nullptr;
+    }
+  }
+
   void MG::createSmoother() {
     pushLevel(param.level);
 
@@ -312,10 +362,25 @@ namespace quda
     // inner solver should recompute the true residual after each cycle if using Schwarz preconditioning
     param_presmooth->compute_true_res = (param_presmooth->schwarz_type != QUDA_INVALID_SCHWARZ) ? true : false;
 
+    // smoother_ilu0: GCR preconditioned by the rank-local ILU(0) of this level's operator (typed preconditioner)
+    const bool smoother_ilu0 = param.mg_global.smoother_ilu0[param.level] == QUDA_BOOLEAN_TRUE;
+    if (smoother_ilu0) {
+      if (param_presmooth->schwarz_type != QUDA_INVALID_SCHWARZ)
+        errorQuda("level %d: the smoother ILU(0) cannot be combined with a Schwarz smoother", param.level);
+      createLevelILU();
+      param_presmooth->inv_type = QUDA_GCR_INVERTER;
+      param_presmooth->residual_type = QUDA_L2_RELATIVE_RESIDUAL;
+    }
+    auto make_smoother = [&](SolverParam &sp) -> Solver * {
+      if (smoother_ilu0)
+        return new GCR(*param.matSmooth, *level_ilu0, *param.matSmoothSloppy, *param.matSmoothSloppy,
+                       *param.matSmoothSloppy, sp);
+      return Solver::create(sp, *param.matSmooth, *param.matSmoothSloppy, *param.matSmoothSloppy, *param.matSmoothSloppy);
+    };
+
     presmoother = ((param.level < param.Nlevel - 1 || param_presmooth->schwarz_type != QUDA_INVALID_SCHWARZ)
                    && param_presmooth->inv_type != QUDA_INVALID_INVERTER && param_presmooth->maxiter > 0) ?
-      Solver::create(*param_presmooth, *param.matSmooth, *param.matSmoothSloppy, *param.matSmoothSloppy,
-                     *param.matSmoothSloppy) :
+      make_smoother(*param_presmooth) :
       nullptr;
     if (param.level < param.Nlevel - 1) { // Create the post smoother
       param_postsmooth = new SolverParam(*param_presmooth);
@@ -330,9 +395,13 @@ namespace quda
       param_postsmooth->compute_true_res = false;
 
       postsmoother = (param_postsmooth->inv_type != QUDA_INVALID_INVERTER && param_postsmooth->maxiter > 0) ?
-        Solver::create(*param_postsmooth, *param.matSmooth, *param.matSmoothSloppy, *param.matSmoothSloppy,
-                       *param.matSmoothSloppy) :
+        make_smoother(*param_postsmooth) :
         nullptr;
+      if (smoother_ilu0)
+        logQuda(QUDA_SUMMARIZE,
+                "level %d smoother: GCR (%d pre, %d post iterations, tol %.2e) preconditioned by the level"
+                " ILU(0)\n",
+                param.level, param.nu_pre, param.nu_post, param.smoother_tol);
     }
     logQuda(QUDA_VERBOSE, "Smoother done\n");
 
@@ -550,6 +619,11 @@ namespace quda
         delete coarse_solver;
         coarse_solver = nullptr;
       }
+      if (coarse_ilu0) { // GCR held it without owning it
+        coarse_ilu0->printStats();
+        delete coarse_ilu0;
+        coarse_ilu0 = nullptr;
+      }
       if (param_coarse_solver) {
         delete param_coarse_solver;
         param_coarse_solver = nullptr;
@@ -650,7 +724,98 @@ namespace quda
       param_coarse_solver->precision_sloppy = param_coarse_solver->precision;
       param_coarse_solver->precision_precondition = param_coarse_solver->precision_sloppy;
 
-      if (param.mg_global.coarse_grid_solution_type[param.level + 1] == QUDA_MATPC_SOLUTION) {
+      const bool coarse_matpc = param.mg_global.coarse_grid_solution_type[param.level + 1] == QUDA_MATPC_SOLUTION;
+      const bool use_ilu0 = param.mg_global.coarse_solver_ilu0[param.level + 1] == QUDA_BOOLEAN_TRUE;
+      if (use_ilu0 && param.level != param.Nlevel - 2)
+        errorQuda("coarse ILU(0) is only supported on the coarsest level (%d), not on level %d", param.Nlevel - 1,
+                  param.level + 1);
+      auto prec_str = [](QudaPrecision p) {
+        return p == QUDA_DOUBLE_PRECISION ? "double" :
+          p == QUDA_SINGLE_PRECISION      ? "single" :
+          p == QUDA_HALF_PRECISION        ? "half" :
+                                            "quarter";
+      };
+      if (param.level == param.Nlevel - 2) {
+        const Dirac &d = coarse_matpc ? *matCoarseSmoother->Expose() : *matCoarseResidual->Expose();
+        logQuda(QUDA_SUMMARIZE,
+                "Coarsest solver on level %d: inverter %d%s, operator %s, fields %s precision, %s site subset, coarse"
+                " ILU(0) %s, %d ranks\n",
+                param.level + 1, param_coarse_solver->inv_type,
+                param_coarse_solver->inv_type == QUDA_GCR_INVERTER ? " (GCR)" : "",
+                d.getDiracType() == QUDA_COARSEPC_DIRAC ? "DiracCoarsePC (Schur complement, QUDA_MATPC_SOLUTION)" :
+                                                          "DiracCoarse (full, QUDA_MAT_SOLUTION)",
+                prec_str(r_coarse[0].Precision()),
+                r_coarse[0].SiteSubset() == QUDA_FULL_SITE_SUBSET ? "full" : "single-parity",
+                !use_ilu0 ? "off" :
+                  param.mg_global.coarse_solver_ilu0_global[param.level + 1] == QUDA_BOOLEAN_TRUE ?
+                            "on (global: the operator of all ranks on every GPU)" :
+                            "on (local: block Jacobi over the ranks)",
+                comm_size());
+      }
+
+      if (use_ilu0) {
+        // GCR preconditioned by the block ILU(0) of the full coarse operator, through GCR's typed
+        // preconditioner constructor (Solver::create would cast any preconditioner to an MG). Full solve:
+        // GCR on DiracCoarse with z = (L U)^{-1} r. Even-odd solve: GCR on the DiracCoarsePC Schur system, with
+        // the parity block of (L U)^{-1} and the X_p factor of its normalization (see CoarseILU0).
+        if (param_coarse_solver->inv_type != QUDA_GCR_INVERTER)
+          errorQuda("coarse ILU(0) needs GCR as the coarsest solver, not inverter %d", param_coarse_solver->inv_type);
+        if (param_coarse_solver->preconditioner)
+          errorQuda("coarse ILU(0) cannot be combined with a coarsest-level Schwarz smoother (GCR already has a "
+                    "preconditioner)");
+        if (param_coarse_solver->deflate) errorQuda("coarse ILU(0) cannot be combined with coarsest-level deflation");
+        if (r_coarse[0].Precision() == QUDA_HALF_PRECISION || r_coarse[0].Precision() == QUDA_QUARTER_PRECISION)
+          errorQuda("coarse ILU(0) supports single or double precision coarse fields, not %s",
+                    prec_str(r_coarse[0].Precision()));
+        auto full = dynamic_cast<const DiracCoarse *>(diracCoarseResidual);
+        if (!full) errorQuda("coarse ILU(0): the coarse residual operator is not a DiracCoarse");
+        const DiracMatrix &mat_ilu = coarse_matpc ? *matCoarseSmoother : *matCoarseResidual;
+
+        const bool check = param.mg_global.run_verify == QUDA_BOOLEAN_TRUE;
+        sprintf(coarse_prefix, "MG level %d (%s): ", param.level + 1,
+                param.mg_global.location[param.level + 1] == QUDA_CUDA_FIELD_LOCATION ? "GPU" : "CPU");
+        pushOutputPrefix(coarse_prefix);
+        const ilu0::Scope scope = param.mg_global.coarse_solver_ilu0_global[param.level + 1] == QUDA_BOOLEAN_TRUE ?
+          ilu0::Scope::global :
+          ilu0::Scope::local;
+        coarse_ilu0 = new CoarseILU0(mat_ilu, *full, r_coarse[0], *param_coarse_solver, check, scope);
+        if (check) {
+          const double e = coarse_ilu0->verifyOperator(r_coarse[0]);
+          if (!(e <= 1e-5)) errorQuda("coarse ILU(0): assembled operator differs from DiracCoarse::M (%e > 1e-5)", e);
+          if (coarse_matpc) {
+            const double es = coarse_ilu0->verifySchur(r_coarse[0]);
+            if (!(es <= 1e-5))
+              errorQuda("coarse ILU(0): DiracCoarsePC::M differs from the Schur complement of the assembled operator"
+                        " (%e > 1e-5)",
+                        es);
+            const auto eo = coarse_ilu0->verifyOrder(r_coarse[0]);
+            const int m = static_cast<int>(coarse_ilu0->normalization());
+            for (int k = 0; k < 3; k++)
+              if (k != m && eo[k] < eo[m])
+                warningQuda("coarse ILU(0): another multiplication order gives a smaller |r - K P r| (%e < %e)", eo[k],
+                            eo[m]);
+          }
+          // single-precision solves: this difference grows with the condition number of L U, so it is
+          // only reported here (the unit test bounds it on a well-conditioned operator)
+          const auto ea = coarse_ilu0->verifyApply(r_coarse[0]);
+          if (!(ea[1] == ea[1]) || !(ea[0] == ea[0])) errorQuda("coarse ILU(0): GPU application is not finite");
+          if (ea[0] > 1e-4 || ea[1] > 1e-4)
+            warningQuda("coarse ILU(0): GPU application vs the host factors: %e, %e (> 1e-4)", ea[0], ea[1]);
+        }
+        popOutputPrefix();
+
+        Solver *solver = new GCR(mat_ilu, *coarse_ilu0, mat_ilu, mat_ilu, mat_ilu, *param_coarse_solver);
+        coarse_solver = new PreconditionedSolver(*solver, *mat_ilu.Expose(), *param_coarse_solver, coarse_prefix);
+        if (check) {
+          const double tol = r_coarse[0].Precision() == QUDA_DOUBLE_PRECISION ? 1e-10 : 1e-5;
+          pushOutputPrefix(coarse_prefix);
+          const auto es = coarse_ilu0->verifySolve(*coarse_solver, *param_coarse_solver, r_coarse[0], tol);
+          popOutputPrefix();
+          if (!(es[0] <= 10 * tol))
+            warningQuda("coarse ILU(0): true residual %e of the tight coarse solve > %e", es[0], 10 * tol);
+          setOutputPrefix(prefix);
+        }
+      } else if (coarse_matpc) {
         Solver *solver = Solver::create(*param_coarse_solver, *matCoarseSmoother, *matCoarseSmoother,
                                         *matCoarseSmoother, *matCoarseSmoother);
         sprintf(coarse_prefix, "MG level %d (%s): ", param.level + 1,
@@ -709,6 +874,10 @@ namespace quda
       if (coarse) delete coarse;
       if (param.level == param.Nlevel-1 || param.cycle_type == QUDA_MG_CYCLE_RECURSIVE) {
 	if (coarse_solver) delete coarse_solver;
+        if (coarse_ilu0) { // GCR held it without owning it
+          coarse_ilu0->printStats();
+          delete coarse_ilu0;
+        }
 	if (param_coarse_solver) delete param_coarse_solver;
       }
 
@@ -730,6 +899,7 @@ namespace quda
     if (presmoother) delete presmoother;
     if (param_presmooth) delete param_presmooth;
     if (param_coarse) delete param_coarse;
+    destroyLevelILU(); // after the smoothers that held it
 
     popLevel();
   }
@@ -1357,6 +1527,17 @@ namespace quda
       solve = Solver::create(solverParam, *param.matSmooth, *param.matSmooth, *param.matSmoothSloppy,
                              *param.matSmoothSloppy);
       solverParam.inv_type = QUDA_MG_INVERTER;
+    } else if (param.mg_global.setup_ilu0[param.level] == QUDA_BOOLEAN_TRUE) {
+      // GCR preconditioned by the rank-local ILU(0) of this level's operator
+      createLevelILU();
+      solverParam.inv_type = QUDA_GCR_INVERTER;
+      solverParam.Nkrylov = 8;
+      solverParam.pipeline = 0;
+      solve = new GCR(*param.matSmooth, *level_ilu0, *param.matSmoothSloppy, *param.matSmoothSloppy,
+                      *param.matSmoothSloppy, solverParam);
+      logQuda(QUDA_SUMMARIZE,
+              "level %d near-null setup: GCR(8) preconditioned by the level ILU(0), tol %.2e, maxiter %d\n",
+              param.level, solverParam.tol, solverParam.maxiter);
     } else {
       solve = Solver::create(solverParam, *param.matSmooth, *param.matSmoothSloppy, *param.matSmoothSloppy,
                              *param.matSmoothSloppy);

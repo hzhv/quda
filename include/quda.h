@@ -716,6 +716,28 @@ extern "C" {
     /** Maximum number of iterations for the solver that wraps around the coarse grid correction and smoother */
     int coarse_solver_maxiter[QUDA_MAX_MG_LEVEL];
 
+    /** Precondition the coarsest-level solver (GCR) with a block ILU(0) of the full coarse operator: lexicographic
+        site order, one Nspin x Ncolor block per site, no fill; set on the coarsest level only. Full coarsest
+        operator (QUDA_MAT_SOLUTION): z = (L U)^{-1} r; even-odd (QUDA_MATPC_SOLUTION): the parity block of
+        (L U)^{-1}, times the diagonal block X_p for the symmetric operator X_p^{-1} S. Single or double precision
+        coarse fields (default false) */
+    QudaBoolean coarse_solver_ilu0[QUDA_MAX_MG_LEVEL];
+
+    /** On several ranks, factor the operator of all ranks on every GPU, gathering the right-hand sides at every
+        application (global ILU(0)); false: every rank factors its own block (block-Jacobi ILU(0) over the ranks,
+        default false) */
+    QudaBoolean coarse_solver_ilu0_global[QUDA_MAX_MG_LEVEL];
+
+    /** Precondition the smoother of this coarse level (not the fine level) with the rank-local block ILU(0) of the
+        level's operator (block Jacobi over the ranks): the smoother becomes GCR with nu_pre / nu_post iterations and
+        that preconditioner; for an even-odd smoother (direct-pc) the preconditioner is B_p X_p or B_p, as on the
+        coarsest level (default false) */
+    QudaBoolean smoother_ilu0[QUDA_MAX_MG_LEVEL];
+
+    /** Precondition the near-null vector setup solver of this coarse level with the same rank-local ILU(0): the setup
+        solver becomes GCR with that preconditioner (default false) */
+    QudaBoolean setup_ilu0[QUDA_MAX_MG_LEVEL];
+
     /** Basis to use for CA coarse solvers */
     QudaCABasis coarse_solver_ca_basis[QUDA_MAX_MG_LEVEL];
 

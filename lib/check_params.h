@@ -943,6 +943,17 @@ void printQudaMultigridParam(QudaMultigridParam *param) {
 
     P(coarse_solver[i], QUDA_INVALID_INVERTER);
     P(coarse_solver_maxiter[i], INVALID_INT);
+#ifdef INIT_PARAM
+    P(coarse_solver_ilu0[i], QUDA_BOOLEAN_FALSE);
+    P(coarse_solver_ilu0_global[i], QUDA_BOOLEAN_FALSE);
+    P(smoother_ilu0[i], QUDA_BOOLEAN_FALSE);
+    P(setup_ilu0[i], QUDA_BOOLEAN_FALSE);
+#else
+    P(coarse_solver_ilu0[i], QUDA_BOOLEAN_INVALID);
+    P(coarse_solver_ilu0_global[i], QUDA_BOOLEAN_INVALID);
+    P(smoother_ilu0[i], QUDA_BOOLEAN_INVALID);
+    P(setup_ilu0[i], QUDA_BOOLEAN_INVALID);
+#endif
     P(smoother[i], QUDA_INVALID_INVERTER);
     P(smoother_solve_type[i], QUDA_INVALID_SOLVE);
 

@@ -477,6 +477,10 @@ void setMultigridParam(QudaMultigridParam &mg_param)
     mg_param.coarse_solver[i] = coarse_solver[i];
     mg_param.coarse_solver_tol[i] = coarse_solver_tol[i];
     mg_param.coarse_solver_maxiter[i] = coarse_solver_maxiter[i];
+    mg_param.coarse_solver_ilu0[i] = mg_coarse_solver_ilu0[i] ? QUDA_BOOLEAN_TRUE : QUDA_BOOLEAN_FALSE;
+    mg_param.coarse_solver_ilu0_global[i] = mg_coarse_solver_ilu0_global[i] ? QUDA_BOOLEAN_TRUE : QUDA_BOOLEAN_FALSE;
+    mg_param.smoother_ilu0[i] = mg_smoother_ilu0[i] ? QUDA_BOOLEAN_TRUE : QUDA_BOOLEAN_FALSE;
+    mg_param.setup_ilu0[i] = mg_setup_ilu0[i] ? QUDA_BOOLEAN_TRUE : QUDA_BOOLEAN_FALSE;
 
     // Basis to use for CA coarse solvers
     mg_param.coarse_solver_ca_basis[i] = coarse_solver_ca_basis[i];
