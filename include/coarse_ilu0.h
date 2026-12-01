@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include <quda_define.h>
 #include <invert_quda.h>
 #include <device_vector.h>
 
@@ -116,8 +117,22 @@ namespace quda
     /** Threads per (row, component) of the split application */
     constexpr int split = 8;
 
-    /** The application kernels: one sweep per right-hand side, batched sweeps, batched split sweeps */
-    enum class Kernel { perrhs, batch, split };
+    /**
+       The application kernels: one sweep per right-hand side, batched sweeps, batched split sweeps, and batched
+       sweeps on the tensor cores (FP64 mma.sync m8n8k4 on the single-precision factors, one warp per row and 8
+       components; sm_80 and later, emulated with warp shuffles before)
+     */
+    enum class Kernel { perrhs, batch, split, tc };
+
+    /**
+       The default kernel: tc where the build targets the tensor cores (CUDA, sm_80 or later; QUDA does not run on a GPU
+       older than the build's), split otherwise
+     */
+#if defined(QUDA_TARGET_CUDA) && (__COMPUTE_CAPABILITY__ >= 800)
+    constexpr Kernel default_kernel = Kernel::tc;
+#else
+    constexpr Kernel default_kernel = Kernel::split;
+#endif
 
     /**
        @brief Assemble the operator that DiracCoarse::M applies to a single right-hand side
@@ -207,17 +222,18 @@ namespace quda
     /**
        @brief The same as applyDevice for a batch of up to max_batch (8) right-hand sides in one launch per level
        (the factors are read once per batch); d.y and d.w hold max_batch * n * bs values
-       @param[in] split Split every block product over ilu0::split threads (the split sweeps), or one thread per
-       component (the batched sweeps)
        @param[in] rhs0 With d.recv: the first right-hand side of the batch in the gathered buffer
+       @param[in] kernel batch (one thread per component), split (every block product split over ilu0::split
+       threads) or tc (tensor cores); not perrhs
      */
     void applyDeviceBatch(cvector_ref<ColorSpinorField> &out, cvector_ref<const ColorSpinorField> &in, const Device &d,
-                          int field_parity, int rhs0 = 0, bool split = true);
+                          int field_parity, int rhs0 = 0, Kernel kernel = Kernel::split);
 
     /**
-       @brief send[k * bs + a] = in(site d.pack_sites[k]), component a, for the d.n_send sites this rank sends
+       @brief send[(j * d.n_send + k) * bs + a] = in[j](site d.pack_sites[k]), component a, for the d.n_send sites
+       this rank sends and every right-hand side j, in one launch per max_batch right-hand sides
      */
-    void packDevice(complex<float> *send, const ColorSpinorField &in, const Device &d, int field_parity);
+    void packDevice(complex<float> *send, cvector_ref<const ColorSpinorField> &in, const Device &d, int field_parity);
 
     /**
        @brief The even-odd system that GCR solves on parity p, with S = A_pp - A_pq A_qq^{-1} A_qp:
@@ -286,7 +302,7 @@ namespace quda
     long n_call = 0;
     std::map<int, long> rhs_per_call; ///< number of calls by number of right-hand sides
     const bool timing;
-    ilu0::Kernel kernel; ///< the application kernels (QUDA_COARSE_ILU0_KERNEL=perrhs|batch|split, default split)
+    ilu0::Kernel kernel; ///< the application kernels (QUDA_COARSE_ILU0_KERNEL=perrhs|batch|split|tc, default tc on sm_80+)
     mutable double t_apply = 0.0;
     mutable double t_pack = 0.0, t_comm = 0.0, t_h2d = 0.0; ///< global scope, timing only: host time of the gather
     double t_factor = 0.0;
@@ -345,7 +361,7 @@ namespace quda
     int pcParity() const { return pc_parity; }
     ilu0::Normalization normalization() const { return norm; }
     ilu0::Scope matrixScope() const { return scope; }
-    /** The application kernels: one sweep per right-hand side, batched sweeps, batched split sweeps */
+    /** The application kernels: one sweep per right-hand side, batched sweeps, batched split sweeps, tensor cores */
     void setKernel(ilu0::Kernel k) { kernel = k; }
     ilu0::Kernel applyKernel() const { return kernel; }
     /** @return sites of the factors */

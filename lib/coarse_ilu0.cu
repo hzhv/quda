@@ -429,13 +429,56 @@ namespace quda
       }
     }
 
+    /** The tensor-core sweeps: one warp of 32 threads per (row, 8 components), threads = rows * bs * 4 */
     template <typename store_t, int nColor>
-    void pack_impl(complex<float> *send, const ColorSpinorField &in, const Device &d, int fp)
+    void apply_tc_impl(cvector_ref<ColorSpinorField> &out, cvector_ref<const ColorSpinorField> &in, const Device &d,
+                       int fp, int rhs0)
     {
       constexpr int bs = 2 * nColor;
-      CoarseILU0Arg<store_t, nColor, Step::pack> arg(in, fp, d.n_send * bs, d.pack_sites, nullptr, nullptr, nullptr,
-                                                     d.pack_parity, nullptr, send);
-      CoarseILU0Launch<decltype(arg), CoarseILU0Pack>(in, arg, "pack", 0, 0);
+      constexpr int threads_per_row = bs / 8 * 32;
+      const int nrhs = static_cast<int>(in.size());
+      const size_t stride = static_cast<size_t>(d.n) * bs;
+      const std::vector<int> &lp = *d.l_level_ptr;
+      const std::vector<int> &up = *d.u_level_ptr;
+      vector_ref<const ColorSpinorField> outc(out.begin(), out.end());
+
+      for (int l = 0; l + 1 < static_cast<int>(lp.size()); l++) {
+        const int beg = lp[l], rows = lp[l + 1] - beg;
+        CoarseILU0BatchArg<store_t, nColor, Step::lower> arg(in, fp, rows * threads_per_row, d.l_rows + beg, d.l_ptr,
+                                                             d.l_col, d.l_val, d.parity, d.recv, d.y, stride);
+        arg.src = d.src;
+        arg.n_send = d.n_send;
+        arg.nrhs_gathered = d.nrhs;
+        arg.rhs0 = rhs0;
+        CoarseILU0Launch<decltype(arg), CoarseILU0LowerTC>(in[0], arg, d.recv ? "lower_tc_gathered" : "lower_tc", l,
+                                                           rows * 4, nrhs);
+      }
+      {
+        CoarseILU0BatchArg<store_t, nColor, Step::diag> arg(in, fp, d.n * threads_per_row, nullptr, nullptr, nullptr,
+                                                            d.dinv, d.parity, d.y, d.w, stride);
+        CoarseILU0Launch<decltype(arg), CoarseILU0DiagTC>(in[0], arg, "diag_tc", 0, d.n, nrhs);
+      }
+      for (int l = 0; l + 1 < static_cast<int>(up.size()); l++) {
+        const int beg = up[l], rows = up[l + 1] - beg;
+        CoarseILU0BatchArg<store_t, nColor, Step::upper> arg(outc, fp, rows * threads_per_row, d.u_rows + beg, d.u_ptr,
+                                                             d.u_col, d.u_val, d.parity, d.w, d.y, stride);
+        arg.dst = d.dst;
+        CoarseILU0Launch<decltype(arg), CoarseILU0UpperTC>(out[0], arg, "upper_tc", l, rows * 4, nrhs);
+      }
+    }
+
+    template <typename store_t, int nColor>
+    void pack_impl(complex<float> *send, cvector_ref<const ColorSpinorField> &in, const Device &d, int fp)
+    {
+      constexpr int bs = 2 * nColor;
+      const size_t per = static_cast<size_t>(d.n_send) * bs;
+      for (size_t j0 = 0; j0 < in.size(); j0 += max_batch) {
+        const size_t j1 = std::min(in.size(), j0 + max_batch);
+        vector_ref<const ColorSpinorField> i(in.begin() + j0, in.begin() + j1);
+        CoarseILU0BatchArg<store_t, nColor, Step::pack> arg(i, fp, d.n_send * bs, d.pack_sites, nullptr, nullptr,
+                                                            nullptr, d.pack_parity, nullptr, send + j0 * per, per);
+        CoarseILU0Launch<decltype(arg), CoarseILU0PackBatch>(in[j0], arg, "pack_batch", 0, 0, static_cast<int>(j1 - j0));
+      }
     }
 
     template <typename store_t>
@@ -448,28 +491,36 @@ namespace quda
       }
     }
 
+    template <typename store_t, int nColor>
+    void apply_batch_nc(cvector_ref<ColorSpinorField> &out, cvector_ref<const ColorSpinorField> &in, const Device &d,
+                        int fp, int rhs0, Kernel kernel)
+    {
+      switch (kernel) {
+      case Kernel::batch: apply_batch_impl<store_t, nColor>(out, in, d, fp, rhs0); break;
+      case Kernel::split: apply_split_impl<store_t, nColor>(out, in, d, fp, rhs0); break;
+      case Kernel::tc: apply_tc_impl<store_t, nColor>(out, in, d, fp, rhs0); break;
+      default: errorQuda("coarse ILU(0): kernel %d is not a batched kernel", static_cast<int>(kernel));
+      }
+    }
+
     template <typename store_t>
     void apply_batch_prec(cvector_ref<ColorSpinorField> &out, cvector_ref<const ColorSpinorField> &in, const Device &d,
-                          int fp, int rhs0, bool sp)
+                          int fp, int rhs0, Kernel kernel)
     {
       switch (in[0].Ncolor()) {
-      case 24:
-        sp ? apply_split_impl<store_t, 24>(out, in, d, fp, rhs0) : apply_batch_impl<store_t, 24>(out, in, d, fp, rhs0);
-        break;
-      case 32:
-        sp ? apply_split_impl<store_t, 32>(out, in, d, fp, rhs0) : apply_batch_impl<store_t, 32>(out, in, d, fp, rhs0);
-        break;
+      case 24: apply_batch_nc<store_t, 24>(out, in, d, fp, rhs0, kernel); break;
+      case 32: apply_batch_nc<store_t, 32>(out, in, d, fp, rhs0, kernel); break;
       default: errorQuda("coarse ILU(0): Ncolor %d not instantiated", in[0].Ncolor());
       }
     }
 
     template <typename store_t>
-    void pack_prec(complex<float> *send, const ColorSpinorField &in, const Device &d, int fp)
+    void pack_prec(complex<float> *send, cvector_ref<const ColorSpinorField> &in, const Device &d, int fp)
     {
-      switch (in.Ncolor()) {
+      switch (in[0].Ncolor()) {
       case 24: pack_impl<store_t, 24>(send, in, d, fp); break;
       case 32: pack_impl<store_t, 32>(send, in, d, fp); break;
-      default: errorQuda("coarse ILU(0): Ncolor %d not instantiated", in.Ncolor());
+      default: errorQuda("coarse ILU(0): Ncolor %d not instantiated", in[0].Ncolor());
       }
     }
 
@@ -494,7 +545,7 @@ namespace quda
     }
 
     void applyDeviceBatch(cvector_ref<ColorSpinorField> &out, cvector_ref<const ColorSpinorField> &in, const Device &d,
-                          int field_parity, int rhs0, bool sp)
+                          int field_parity, int rhs0, Kernel kernel)
     {
       if (in.size() != out.size() || in.size() == 0 || in.size() > static_cast<size_t>(max_batch))
         errorQuda("coarse ILU(0): batch of %lu inputs, %lu outputs (1 to %d)", in.size(), out.size(), max_batch);
@@ -504,21 +555,31 @@ namespace quda
         checkSubset(in[k], field_parity);
         checkSubset(out[k], field_parity);
       }
+      if (kernel == Kernel::tc) {
+#ifndef QUDA_TARGET_CUDA
+        errorQuda("coarse ILU(0): the tensor-core kernels need the CUDA target");
+#endif
+        if (device::warp_size() != 32) errorQuda("coarse ILU(0): the tensor-core kernels need warps of 32 threads");
+      }
       switch (in[0].Precision()) {
-      case QUDA_DOUBLE_PRECISION: apply_batch_prec<double>(out, in, d, field_parity, rhs0, sp); break;
-      case QUDA_SINGLE_PRECISION: apply_batch_prec<float>(out, in, d, field_parity, rhs0, sp); break;
+      case QUDA_DOUBLE_PRECISION: apply_batch_prec<double>(out, in, d, field_parity, rhs0, kernel); break;
+      case QUDA_SINGLE_PRECISION: apply_batch_prec<float>(out, in, d, field_parity, rhs0, kernel); break;
       default: errorQuda("coarse ILU(0): precision %d not supported (single or double)", in[0].Precision());
       }
     }
 
-    void packDevice(complex<float> *send, const ColorSpinorField &in, const Device &d, int field_parity)
+    void packDevice(complex<float> *send, cvector_ref<const ColorSpinorField> &in, const Device &d, int field_parity)
     {
-      checkSubset(in, field_parity);
+      if (in.size() == 0) errorQuda("coarse ILU(0): nothing to pack");
+      for (auto k = 0u; k < in.size(); k++) {
+        if (in[k].Precision() != in[0].Precision()) errorQuda("coarse ILU(0): mixed precisions in a batch");
+        checkSubset(in[k], field_parity);
+      }
       if (!d.pack_sites) errorQuda("coarse ILU(0): no pack list (local factors)");
-      switch (in.Precision()) {
+      switch (in[0].Precision()) {
       case QUDA_DOUBLE_PRECISION: pack_prec<double>(send, in, d, field_parity); break;
       case QUDA_SINGLE_PRECISION: pack_prec<float>(send, in, d, field_parity); break;
-      default: errorQuda("coarse ILU(0): precision %d not supported (single or double)", in.Precision());
+      default: errorQuda("coarse ILU(0): precision %d not supported (single or double)", in[0].Precision());
       }
     }
 

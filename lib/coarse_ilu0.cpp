@@ -340,15 +340,19 @@ namespace quda
     bs(meta.Nspin() * meta.Ncolor()),
     scope(scope),
     timing(getenv("QUDA_COARSE_ILU0_TIMING") && strcmp(getenv("QUDA_COARSE_ILU0_TIMING"), "1") == 0),
-    kernel(ilu0::Kernel::split)
+    kernel(ilu0::default_kernel)
   {
     if (const char *k = getenv("QUDA_COARSE_ILU0_KERNEL")) {
       if (strcmp(k, "perrhs") == 0)
         kernel = ilu0::Kernel::perrhs;
       else if (strcmp(k, "batch") == 0)
         kernel = ilu0::Kernel::batch;
-      else if (strcmp(k, "split") != 0)
-        errorQuda("QUDA_COARSE_ILU0_KERNEL=%s: perrhs, batch or split", k);
+      else if (strcmp(k, "split") == 0)
+        kernel = ilu0::Kernel::split;
+      else if (strcmp(k, "tc") == 0)
+        kernel = ilu0::Kernel::tc;
+      else
+        errorQuda("QUDA_COARSE_ILU0_KERNEL=%s: perrhs, batch, split or tc", k);
     }
     host_timer_t setup_timer;
     setup_timer.start();
@@ -525,12 +529,14 @@ namespace quda
               pc_parity == 0 ? "even-even" : "odd-odd");
     }
     logQuda(QUDA_SUMMARIZE,
-            "coarse ILU(0): precisions: input fields %s, links %s, factorization double (host), factors and solves"
-            " complex single (GPU); %.1f MB of factors; device timing %s; %s\n",
+            "coarse ILU(0): precisions: input fields %s, links %s, factorization double (host), factors complex"
+            " single (GPU), solves with %s sums; %.1f MB of factors; device timing %s; %s\n",
             meta.Precision() == QUDA_DOUBLE_PRECISION ? "double" : "single",
-            Yd.Precision() == QUDA_DOUBLE_PRECISION ? "double" : "single", factor_bytes / 1048576.0,
+            Yd.Precision() == QUDA_DOUBLE_PRECISION ? "double" : "single",
+            kernel == ilu0::Kernel::tc ? "double" : "single", factor_bytes / 1048576.0,
             timing ? "on (QUDA_COARSE_ILU0_TIMING=1)" : "off",
             kernel == ilu0::Kernel::split ? "split batched sweeps (8 threads per component, up to 8 right-hand sides)" :
+              kernel == ilu0::Kernel::tc  ? "tensor-core batched sweeps (FP64 mma, up to 8 right-hand sides)" :
               kernel == ilu0::Kernel::batch ? "batched sweeps (up to 8 right-hand sides per launch)" :
                                               "one sweep per right-hand side");
     logQuda(
@@ -598,7 +604,7 @@ namespace quda
           const size_t j1 = std::min(in.size(), j0 + ilu0::max_batch);
           vector_ref<ColorSpinorField> o(out.begin() + j0, out.begin() + j1);
           vector_ref<const ColorSpinorField> i(in.begin() + j0, in.begin() + j1);
-          ilu0::applyDeviceBatch(o, i, d, p, static_cast<int>(j0), kernel == ilu0::Kernel::split);
+          ilu0::applyDeviceBatch(o, i, d, p, static_cast<int>(j0), kernel);
         }
       } else {
         for (auto j = 0u; j < in.size(); j++) ilu0::applyDevice(out[j], in[j], d, p, static_cast<int>(j));
@@ -630,7 +636,7 @@ namespace quda
 
     host_timer_t timer;
     if (timing) timer.start();
-    for (int j = 0; j < nrhs; j++) ilu0::packDevice(send_d.data() + j * per, in[j], d, p);
+    ilu0::packDevice(send_d.data(), in, d, p);
     qudaMemcpy(send_h, send_d.data(), bytes, qudaMemcpyDeviceToHost);
     if (timing) {
       timer.stop();

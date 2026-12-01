@@ -21,7 +21,14 @@ Details:
 - **Full and even-odd coarse solves.** For an even-odd coarse solve (`--mg-coarse-solve-type L direct-pc`, i.e. `DiracCoarsePC`) the factors are those of the full operator. The preconditioner of the Schur system on parity p is built from B_p, the parity-p block of (LU)⁻¹:
   - `B_p X_p` for QUDA's symmetric operator X_p⁻¹S (matpc even-even / odd-odd);
   - `B_p` for the asymmetric S.
-- **Batches.** All right-hand sides of a multi-RHS solve go through one call. The default kernel applies up to 8 per launch and splits every block product over 8 threads. `QUDA_COARSE_ILU0_KERNEL=batch|perrhs` selects the two simpler kernels, kept for comparison.
+- **Several right-hand sides at once.** The right-hand sides of a multi-RHS solve (for example 8, as with MGProton's `<max_rhs>8</max_rhs>`) are solved together, not one after the other:
+  - one call of the preconditioner takes all of them;
+  - every level of the triangular solves is one launch for up to 8 right-hand sides, so the factors are read once per 8;
+  - in the global scope, the gather is done once per call for all of them: one pack launch per 8 right-hand sides, one device-to-host copy, one host allgather, one upload.
+- **Kernels** (`QUDA_COARSE_ILU0_KERNEL`), all on the same factors:
+  - `tc` (default when QUDA is built for sm_80 or later): the block products on the tensor cores, FP64 `mma.sync.m8n8k4` as in LUPANAR, one warp per row and 8 components; FP32 factors and vectors, FP64 sums;
+  - `split` (default for older builds): every block product split over 8 threads per component, with a warp reduction; FP32 arithmetic;
+  - `batch` and `perrhs`: one thread per component, batched or one right-hand side per launch, kept for comparison.
 - **Lifetime.** The factors are rebuilt whenever the multigrid rebuilds the coarse operators (setup, `updateMultigridQuda`).
 - **Checks.** `--verify true` (`run_verify`) adds checks at setup:
   - the assembled matrix against `DiracCoarse::M`, rank by rank for the local scope;
@@ -122,15 +129,48 @@ The comparison of the coarsest solver with and without the ILU kept everything e
 - `setup_maxiter_refresh` was 0, so the near-null vectors are kept;
 - the hierarchy, the null-space basis and the right-hand sides are therefore identical in all phases.
 
-Results (QUDA tol 1e-7, true residuals ≤ 7.5e-8, batches of 8 RHS):
+Results on 16 A100s (4 nodes, grid 2 2 2 2): wall time of the whole solve, in seconds per batch of 8 RHS (divide by 8 for seconds per RHS). QUDA tol 1e-7, true residuals ≤ 7.5e-8, batches 2–10, each kernel run twice in one allocation, SD 0.010–0.023 s.
 
-| configuration | s per batch of 8 RHS | coarsest GCR its per batch |
-|---|---|---|
-| coarsest ILU off | 0.503 ± 0.012 | 124.8 |
-| global coarsest ILU, same setup | 0.586 ± 0.016 (+16.5%) | 67.7 |
-| block-Jacobi coarsest ILU, same setup | 0.521 ± 0.014 (+3.7%) | 106.8 |
+| configuration | `split` kernel | `tc` kernel (default) | tc vs split | coarsest GCR its per batch |
+|---|---|---|---|---|
+| coarsest ILU off | 0.513 (0.064 / RHS) | 0.510 (0.064 / RHS) | — (no ILU call) | 124.8 |
+| global coarsest ILU, same setup | 0.599 (+16.5% vs off) | 0.553 (+8.4% vs off) | −7.7% | 67.7 |
+| block-Jacobi coarsest ILU, same setup | 0.531 (+3.7% vs off) | 0.518 (+1.4% vs off) | −2.4% | 106.8 |
 
-On this problem the ILU halves the coarsest iterations, but the solve gets slower. At 16 sites per GPU a coarsest matvec is very cheap, and an ILU application (34 sequential levels, plus a gather for the global scope) costs more than the matvecs it saves.
+The "off" row runs no ILU, so the kernel makes no difference there. The "vs off" percentages are against the off phases of the same run.
+
+The same A/Bs on 4 GPUs (1 node, grid 1 1 2 2) and 8 GPUs (2 nodes, grid 1 2 2 2), seconds per batch of 8 RHS. The 16-GPU numbers are from the table above, and the MGProton-scope row is the configuration with the global L2 ILU and the ILU-preconditioned L1 smoother and setup.
+
+| configuration | 4 GPUs `split` | 4 GPUs `tc` | 8 GPUs `split` | 8 GPUs `tc` | 16 GPUs `split` | 16 GPUs `tc` |
+|---|---|---|---|---|---|---|
+| coarsest ILU off | 0.699 | 0.698 | 0.568 | 0.568 | 0.513 | 0.510 |
+| global coarsest ILU | 0.767 (+9.7%) | 0.730 (+4.6%) | 0.629 (+10.8%) | 0.593 (+4.4%) | 0.599 (+16.5%) | 0.553 (+8.4%) |
+| block-Jacobi coarsest ILU | 0.733 (+4.9%) | 0.710 (+1.9%) | 0.588 (+3.5%) | 0.570 (+0.6%) | 0.531 (+3.7%) | 0.518 (+1.4%) |
+| MGProton scope | 0.798 | 0.732 | 0.652 | 0.591 | 0.589 | 0.536 |
+
+- On no GPU count does the ILU make the solve faster.
+- The share of the global ILU grows with the GPU count. The solve without ILU scales poorly (1.37× from 4 to 16 GPUs), while every application of the global ILU still sweeps all 512 sites and gathers the right-hand sides.
+- `tc` is faster than `split` on every GPU count: by 5–8% for the whole solve with the global ILU, and by 8–9% in the MGProton scope. The two kernels give the same true residuals to the printed digits; the iteration counts are those of the `split` kernel.
+
+On this problem the global ILU halves the coarsest iterations, but the solve gets slower. The coarsest lattice has 4³×8 = 512 sites, that is 32 sites per GPU on 16 GPUs, and 16 per GPU on the parity of the even-odd coarsest solve. A coarsest matvec is then very cheap. An ILU application costs more than the matvecs it saves: it has 34 sequential levels over all 512 sites, plus a gather for the global scope.
+
+The tensor-core kernel halves what the global ILU adds to the solve. That is the time with the ILU minus the time without it, in the same run: 0.085 s per batch with `split`, 0.043 s with `tc`.
+
+The block-Jacobi ILU is cheap but weak:
+- each GPU factors only its own 2⁴ block of 32 sites, with no gather;
+- it drops every coupling between GPUs, about half of the couplings at 2 sites per direction per GPU;
+- so it removes few iterations (124.8 → 106.8).
+
+**Application kernels** (`coarse_ilu0_test --ilu-bench`: the 4³×8 coarsest operator of this problem, Nvec 32, even-odd, all kernels on the same factors). Times are in milliseconds per call. One call is one application of the preconditioner, z = (LU)⁻¹ r, on 1 or on 8 right-hand sides at once: the lower, diagonal and upper sweeps, plus the gather for the global scope.
+
+| case | `perrhs` | `batch` | `split` | `tc` |
+|---|---|---|---|---|
+| 1 GPU, 1 RHS per call | 2.64 | 7.61 | 1.05 | 0.82 |
+| 1 GPU, 8 RHS per call | 21.1 | 10.4 | 1.42 | 0.88 |
+| 16 GPUs, global, 8 RHS per call (with the gather) | 21.6 | 10.7 | 1.63 | 1.07 |
+| 16 GPUs, block Jacobi, 8 RHS per call | 2.04 | 1.50 | 0.233 | 0.143 |
+
+`batch` reproduces `perrhs` bitwise; `split` and `tc` differ from it by at most 1.8e-6 relative (other summation order; FP64 sums for `tc`). Against the FP64 host factors, the `tc` application is closer than the `split` one (about 5.5e-8 vs 8.5e-8 relative in the unit test), because only the storage of the factors is FP32.
 
 The ILU pays off when the coarsest solve is hard and the coarsest lattice per GPU is not tiny. In the two-level case above, at m −1.0, it cut the coarse iterations about 75×.
 
@@ -150,7 +190,8 @@ Both also have the same level structure: 17 + 17 levels, widest 62 rows.
   - CUDA only; HIP and SYCL were not built or tested.
   - Coarse blocks of 48 and 64 only (Nvec 24, 32).
   - Coarse fields in single or double precision; half precision is not supported.
-- **Arithmetic and ordering.** Lexicographic site order only. The factors and sweeps are in FP32; the factorization is FP64.
+- **Arithmetic and ordering.** Lexicographic site order only. The factorization is FP64; the factors are stored in FP32; the sweeps sum in FP32 (`split`, `batch`, `perrhs`) or FP64 (`tc`).
+- **Tensor-core kernel.** CUDA only, warps of 32 threads. It uses FP64 `mma.sync`, which needs sm_80 or later. Builds for older GPUs default to `split`; there `tc` falls back to a warp-shuffle emulation, which was neither compiled nor run.
 - **Where it applies.**
   - Not on the fine level.
   - Not combined with coarsest-level deflation or with a Schwarz smoother on the same level.
@@ -169,10 +210,11 @@ Both also have the same level structure: 17 + 17 levels, widest 62 rows.
 ## Next steps (performance, not done yet)
 
 1. **Fewer sequential levels.** The lexicographic order gives 17 + 17 levels on a 4³×8 lattice, and each level is one launch. A parallel ordering (multi-color or nested dissection) would cut that, at the price of a different, possibly weaker, ILU(0).
-2. **Fewer launches per call.**
-   - Pack all right-hand sides in one launch; the global scope uses one per RHS now.
-   - Run the whole sweep as one cooperative kernel with a grid-wide synchronization between levels, as LUPANAR does, or capture the level sequence in a CUDA graph. Now each level is its own launch.
-3. **Tensor cores for the block × right-hand-side products.** LUPANAR applies them with FP64 MMA (`mma.sync.m8n8k4.f64`). Here they are FP32 SIMT products, split over 8 threads per component with a warp reduction.
+2. **Fewer launches per call.** Run the whole sweep as one cooperative kernel with a grid-wide synchronization between levels, as LUPANAR does, or capture the level sequence in a CUDA graph. Now each level is its own launch.
+3. **More parallelism per level in the `tc` kernel.**
+   - A level of the 4³×8 operator has about 30 rows. That is about 240 warps for 108 SMs, each walking the blocks of its row one after the other.
+   - A call streams the 144 MB of factors at about a tenth of the A100's memory bandwidth.
+   - Splitting the blocks of a row over several warps, with a shared-memory reduction, would add memory-level parallelism.
 4. **Gather on the device.** Replace the host allgather of the global scope with GPU-aware MPI or NCCL, or skip it with an owner-computes distributed triangular solve.
 5. **A cheaper setup.** Factor on the GPU, or keep the factors when the coarse operator has not changed.
 6. **Better fits for the coarse problem.**

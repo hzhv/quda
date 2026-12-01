@@ -1,5 +1,6 @@
 #pragma once
 
+#include <quda_define.h>
 #include <color_spinor_field_order.h>
 #include <kernel.h>
 #include <array.h>
@@ -18,9 +19,10 @@
    (the even-odd coarse solve) is read as zero on the other parity and written on its own parity only.
 
    Global factors on several ranks (the matrix of all ranks on every GPU): the pack step copies this rank's
-   field into a send buffer; the lower sweep reads its right-hand side from the gathered buffer of all ranks
-   (src: the position of every global site in it, or -1 for a site of the other parity); the upper sweep
-   writes the sites of this rank into its field (dst: the local index of every global site, or -1).
+   fields into a send buffer (CoarseILU0PackBatch, all the right-hand sides of a batch in one launch); the lower sweep
+   reads its right-hand side from the gathered buffer of all ranks (src: the position of every global site in it, or -1
+   for a site of the other parity); the upper sweep writes the sites of this rank into its field (dst: the local index
+   of every global site, or -1).
  */
 
 namespace quda
@@ -162,28 +164,6 @@ namespace quda
       const int l = arg.dst ? arg.dst[i] : i;
       if (l >= 0 && (arg.field_parity < 0 || p == arg.field_parity))
         arg.field(arg.field_parity < 0 ? p : 0, l >> 1, s, c) = complex<typename Arg::real>(acc.real(), acc.imag());
-    }
-  };
-
-  /**
-     send[slot] = r(site slot of this rank) for the sites of the field's subset (rows: their local indices,
-     parity: their parities), one right-hand side
-   */
-  template <typename Arg> struct CoarseILU0Pack {
-    const Arg &arg;
-    constexpr CoarseILU0Pack(const Arg &arg) : arg(arg) { }
-    static constexpr const char *filename() { return KERNEL_FILE; }
-
-    __device__ __host__ inline void operator()(int tid)
-    {
-      constexpr int bs = Arg::bs;
-      const int k = tid / bs;
-      const int a = tid - k * bs;
-      const int l = arg.rows[k];
-      const int s = a / Arg::nColor;
-      const int c = a - s * Arg::nColor;
-      const complex<typename Arg::real> r = arg.field(arg.field_parity < 0 ? arg.parity[k] : 0, l >> 1, s, c);
-      arg.out[static_cast<size_t>(k) * bs + a] = typename Arg::C(r.real(), r.imag());
     }
   };
 
@@ -360,6 +340,33 @@ namespace quda
   };
 
   /**
+     The batched pack: send[k * stride + slot * bs + a] = r_k(site slot of this rank) for the right-hand sides k of
+     the batch (rows: the local indices of the n_send sites, parity: their parities), in one launch
+   */
+  template <typename Arg> struct CoarseILU0PackBatch {
+    const Arg &arg;
+    constexpr CoarseILU0PackBatch(const Arg &arg) : arg(arg) { }
+    static constexpr const char *filename() { return KERNEL_FILE; }
+
+    __device__ __host__ inline void operator()(int tid)
+    {
+      constexpr int bs = Arg::bs;
+      const int slot = tid / bs;
+      const int a = tid - slot * bs;
+      const int l = arg.rows[slot];
+      const int s = a / Arg::nColor;
+      const int c = a - s * Arg::nColor;
+      const int fp = arg.field_parity < 0 ? arg.parity[slot] : 0;
+#pragma unroll
+      for (int k = 0; k < Arg::max_batch; k++) {
+        if (k >= arg.nrhs) continue;
+        const complex<typename Arg::real> r = arg.field[k](fp, l >> 1, s, c);
+        arg.out[k * arg.stride + static_cast<size_t>(slot) * bs + a] = typename Arg::C(r.real(), r.imag());
+      }
+    }
+  };
+
+  /**
      The split application: the batched sweeps with every block product split over ilu0::split threads per (row,
      component). Thread s of a group holds columns [s * bs / split, (s + 1) * bs / split) of every block; the groups
      are the lanes j + s * (warp_size / split) of a warp, and warp_combine sums them into lane group 0, which
@@ -493,6 +500,198 @@ namespace quda
         if (k >= arg.nrhs) continue;
         const typename Arg::C z = arg.in[k * arg.stride + static_cast<size_t>(i) * bs + t.a] - acc[k];
         arg.out[k * arg.stride + static_cast<size_t>(i) * bs + t.a] = z;
+        if (write)
+          arg.field[k](arg.field_parity < 0 ? p : 0, l >> 1, sp, c) = complex<typename Arg::real>(z.real(), z.imag());
+      }
+    }
+  };
+
+  /**
+     The tensor-core application: the batched sweeps with the block products on the tensor cores, as FP64
+     mma.sync.m8n8k4 (the instruction of LUPANAR's tensor-core kernel). One warp per (row, tile of 8 components);
+     lane = 4 g + t. The product sum_b B[a][b] x_k[b] of a complex block and up to 8 complex right-hand sides takes,
+     for every 4 columns b0 .. b0 + 3, four real m8n8k4 products with A[g][t] = Re or Im B[8 tile + g][b0 + t] and
+     B[t][g] = Re or Im x_g[b0 + t] (zero for g >= nrhs): Re += Re B Re x - Im B Im x, Im += Re B Im x + Im B Re x,
+     each term in its own accumulator so that the four chains are independent. The accumulator of lane (g, t) is
+     component 8 tile + g of right-hand sides 2t and 2t + 1. The single-precision factors and vectors are exact in
+     FP64, and the sums are in FP64, rounded to single precision when stored. Before sm_80 the products are emulated
+     with warp shuffles (same fragments, same results up to the order of the FP64 sums). Device only, CUDA only, warps
+     of 32 threads; the warps of a launch are full (threads = rows * bs * 4, blocks of whole warps).
+   */
+  template <bool is_device> struct ilu0_mma_m8n8k4 {
+    inline void operator()(double &, double &, double, double, int) { }
+  };
+
+  template <> struct ilu0_mma_m8n8k4<true> {
+    __device__ inline void operator()(double &c0, double &c1, double a, double b, int lane)
+    {
+#if defined(QUDA_TARGET_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      (void)lane;
+      asm volatile("mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64 {%0,%1}, {%2}, {%3}, {%0,%1};"
+                   : "+d"(c0), "+d"(c1)
+                   : "d"(a), "d"(b));
+#elif defined(QUDA_TARGET_CUDA)
+      // lane 4 g + t holds a = A[g][t] and b = B[t][g]; c_j = C[g][2t + j] += sum_k A[g][k] B[k][2t + j]
+      const int g = lane >> 2, t = lane & 3;
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        const double ak = __shfl_sync(0xffffffff, a, 4 * g + k);
+        const double b0 = __shfl_sync(0xffffffff, b, 8 * t + k);
+        const double b1 = __shfl_sync(0xffffffff, b, 8 * t + 4 + k);
+        c0 += ak * b0;
+        c1 += ak * b1;
+      }
+#else
+      (void)c0, (void)c1, (void)a, (void)b, (void)lane;
+#endif
+    }
+  };
+
+  /** c0, c1 += the FP64 m8n8k4 product of the fragments a, b of the warp */
+  __device__ __host__ inline void ilu0_mma(double &c0, double &c1, double a, double b, int lane)
+  {
+    target::dispatch<ilu0_mma_m8n8k4>(c0, c1, a, b, lane);
+  }
+
+  template <typename Arg> struct CoarseILU0TCIndex {
+    int r;    ///< row of the level (diag: site)
+    int tile; ///< tile of 8 components
+    int lane, g, t;
+    __device__ __host__ inline CoarseILU0TCIndex(int tid)
+    {
+      constexpr int tiles = Arg::bs / 8;
+      const int warp = tid / 32;
+      lane = tid % 32;
+      r = warp / tiles;
+      tile = warp - r * tiles;
+      g = lane >> 2;
+      t = lane & 3;
+    }
+    /** the component of the accumulator */
+    __device__ __host__ inline int a() const { return 8 * tile + g; }
+  };
+
+  struct CoarseILU0TCAcc {
+    double rr[2] = {0.0, 0.0}, ii[2] = {0.0, 0.0}, ri[2] = {0.0, 0.0}, ir[2] = {0.0, 0.0};
+    /** the sum for right-hand side 2t + j */
+    __device__ __host__ inline complex<double> operator()(int j) const
+    {
+      return complex<double>(rr[j] - ii[j], ri[j] + ir[j]);
+    }
+  };
+
+  /** acc += sum_b B[a][b] x_k[b] for the tile of the warp: B a block, B[b * bs + a]; x the right-hand sides,
+      x[k * stride + b] */
+  template <typename Arg>
+  __device__ __host__ inline void tc_product(CoarseILU0TCAcc &acc, const typename Arg::C *B, const typename Arg::C *x,
+                                             const CoarseILU0TCIndex<Arg> &t, const Arg &arg)
+  {
+    constexpr int bs = Arg::bs;
+    static_assert(bs % 8 == 0, "the block size must be a multiple of 8");
+    const typename Arg::C *Bt = B + 8 * t.tile + t.g;
+    const typename Arg::C *xg = x + t.g * arg.stride;
+    const bool live = t.g < arg.nrhs;
+#pragma unroll
+    for (int b0 = 0; b0 < bs; b0 += 4) {
+      const typename Arg::C Bv = Bt[(b0 + t.t) * bs];
+      const typename Arg::C xv = live ? xg[b0 + t.t] : typename Arg::C(0.0f, 0.0f);
+      ilu0_mma(acc.rr[0], acc.rr[1], Bv.real(), xv.real(), t.lane);
+      ilu0_mma(acc.ii[0], acc.ii[1], Bv.imag(), xv.imag(), t.lane);
+      ilu0_mma(acc.ri[0], acc.ri[1], Bv.real(), xv.imag(), t.lane);
+      ilu0_mma(acc.ir[0], acc.ir[1], Bv.imag(), xv.real(), t.lane);
+    }
+  }
+
+  template <typename Arg> struct CoarseILU0LowerTC {
+    const Arg &arg;
+    constexpr CoarseILU0LowerTC(const Arg &arg) : arg(arg) { }
+    static constexpr const char *filename() { return KERNEL_FILE; }
+
+    __device__ __host__ inline void operator()(int tid)
+    {
+      constexpr int bs = Arg::bs;
+      const CoarseILU0TCIndex<Arg> t(tid);
+      const int i = arg.rows[t.r];
+      CoarseILU0TCAcc acc;
+      for (int q = arg.ptr[i]; q < arg.ptr[i + 1]; q++)
+        tc_product(acc, arg.val + static_cast<size_t>(q) * bs * bs, arg.out + static_cast<size_t>(arg.col[q]) * bs, t,
+                   arg);
+
+      const int a = t.a(), sp = a / Arg::nColor, c = a - sp * Arg::nColor;
+      const int p = arg.parity[i];
+#pragma unroll
+      for (int j = 0; j < 2; j++) {
+        const int k = 2 * t.t + j;
+        if (k >= arg.nrhs) continue;
+        complex<double> ri(0.0, 0.0);
+        if (arg.in) {
+          const int g = arg.src[i];
+          if (g >= 0) {
+            const int rank = g / arg.n_send, slot = g - rank * arg.n_send;
+            const typename Arg::C v
+              = arg.in[((static_cast<size_t>(rank) * arg.nrhs_gathered + arg.rhs0 + k) * arg.n_send + slot) * bs + a];
+            ri = complex<double>(v.real(), v.imag());
+          }
+        } else if (arg.field_parity < 0 || p == arg.field_parity) {
+          const complex<typename Arg::real> v = arg.field[k](arg.field_parity < 0 ? p : 0, i >> 1, sp, c);
+          ri = complex<double>(v.real(), v.imag());
+        }
+        const complex<double> y = ri - acc(j);
+        arg.out[k * arg.stride + static_cast<size_t>(i) * bs + a] = typename Arg::C(y.real(), y.imag());
+      }
+    }
+  };
+
+  template <typename Arg> struct CoarseILU0DiagTC {
+    const Arg &arg;
+    constexpr CoarseILU0DiagTC(const Arg &arg) : arg(arg) { }
+    static constexpr const char *filename() { return KERNEL_FILE; }
+
+    __device__ __host__ inline void operator()(int tid)
+    {
+      constexpr int bs = Arg::bs;
+      const CoarseILU0TCIndex<Arg> t(tid);
+      const int i = t.r;
+      CoarseILU0TCAcc acc;
+      tc_product(acc, arg.val + static_cast<size_t>(i) * bs * bs, arg.in + static_cast<size_t>(i) * bs, t, arg);
+#pragma unroll
+      for (int j = 0; j < 2; j++) {
+        const int k = 2 * t.t + j;
+        if (k < arg.nrhs) {
+          const complex<double> w = acc(j);
+          arg.out[k * arg.stride + static_cast<size_t>(i) * bs + t.a()] = typename Arg::C(w.real(), w.imag());
+        }
+      }
+    }
+  };
+
+  template <typename Arg> struct CoarseILU0UpperTC {
+    const Arg &arg;
+    constexpr CoarseILU0UpperTC(const Arg &arg) : arg(arg) { }
+    static constexpr const char *filename() { return KERNEL_FILE; }
+
+    __device__ __host__ inline void operator()(int tid)
+    {
+      constexpr int bs = Arg::bs;
+      const CoarseILU0TCIndex<Arg> t(tid);
+      const int i = arg.rows[t.r];
+      CoarseILU0TCAcc acc;
+      for (int q = arg.ptr[i]; q < arg.ptr[i + 1]; q++)
+        tc_product(acc, arg.val + static_cast<size_t>(q) * bs * bs, arg.out + static_cast<size_t>(arg.col[q]) * bs, t,
+                   arg);
+
+      const int a = t.a(), sp = a / Arg::nColor, c = a - sp * Arg::nColor;
+      const int p = arg.parity[i];
+      const int l = arg.dst ? arg.dst[i] : i;
+      const bool write = l >= 0 && (arg.field_parity < 0 || p == arg.field_parity);
+#pragma unroll
+      for (int j = 0; j < 2; j++) {
+        const int k = 2 * t.t + j;
+        if (k >= arg.nrhs) continue;
+        const typename Arg::C w = arg.in[k * arg.stride + static_cast<size_t>(i) * bs + a];
+        const complex<double> zd = complex<double>(w.real(), w.imag()) - acc(j);
+        const typename Arg::C z(zd.real(), zd.imag());
+        arg.out[k * arg.stride + static_cast<size_t>(i) * bs + a] = z;
         if (write)
           arg.field[k](arg.field_parity < 0 ? p : 0, l >> 1, sp, c) = complex<typename Arg::real>(z.real(), z.imag());
       }

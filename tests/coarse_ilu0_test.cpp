@@ -31,7 +31,7 @@
 //      Checksums of the global-scope outputs, to be compared between runs on 1, 4 and 16 ranks (bitwise equal).
 // --ilu-bench N: only time the application on a coarsest operator of 4^3 x 8 sites (that of a 32^3 x 64 lattice with
 // blocks 4^4 and 2^4), blocks 64 x 64, even-odd symmetric: N calls of 1 and of 8 right-hand sides with each
-// application kernel (one sweep per right-hand side, batched sweeps, split batched sweeps), on the same factors
+// application kernel (one sweep per right-hand side, batched, split batched, tensor-core sweeps), on the same factors
 // (outputs compared), both scopes on several ranks; for profiles (nsys) and the A/B.
 // Exit code: the number of failed checks.
 #include <cmath>
@@ -1337,9 +1337,10 @@ template <int nColor> void bench(const std::array<int, 4> &Lg, int ncalls)
     for (int nrhs : {1, nb}) {
       vector_ref<const ColorSpinorField> i(in.begin(), in.begin() + nrhs);
       vector_ref<ColorSpinorField> oa(out_a.begin(), out_a.begin() + nrhs), ob(out_b.begin(), out_b.begin() + nrhs);
-      const std::pair<ilu0::Kernel, const char *> kernels[3] = {{ilu0::Kernel::perrhs, "one sweep per rhs"},
+      const std::pair<ilu0::Kernel, const char *> kernels[4] = {{ilu0::Kernel::perrhs, "one sweep per rhs"},
                                                                 {ilu0::Kernel::batch, "batched sweeps"},
-                                                                {ilu0::Kernel::split, "split batched sweeps"}};
+                                                                {ilu0::Kernel::split, "split batched sweeps"},
+                                                                {ilu0::Kernel::tc, "tensor-core sweeps"}};
       std::vector<std::vector<cd>> ref(nrhs);
       for (const auto &kn : kernels) {
         ilu.setKernel(kn.first);
@@ -1376,10 +1377,11 @@ template <int nColor> void bench(const std::array<int, 4> &Lg, int ncalls)
                 std::string("bench ") + sname + ", " + std::to_string(nrhs)
                   + " rhs: batched vs per-rhs sweeps on the same factors, bitwise (max |diff|)",
                 d, 0.0);
-        else // the split sums the columns in another order: two single-precision results, each ~6e-7 from FP64
+        else // split: the columns in another order; tc: FP64 sums. Single-precision results, each ~6e-7 from FP64
           check(d <= 1e-5 * zmax,
                 std::string("bench ") + sname + ", " + std::to_string(nrhs)
-                  + " rhs: split vs per-rhs sweeps on the same factors (max |diff| / max |z|)",
+                  + " rhs: " + (kn.first == ilu0::Kernel::tc ? "tensor-core" : "split")
+                  + " vs per-rhs sweeps on the same factors (max |diff| / max |z|)",
                 d / zmax, 1e-5);
       }
     }
