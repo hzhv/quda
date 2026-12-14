@@ -46,7 +46,7 @@ namespace quda
     long long flops() const override { return 8ll * Arg::bs * Arg::bs * blocks * nrhs; }
     long long bytes() const override
     {
-      return static_cast<long long>(blocks) * Arg::bs * Arg::bs * sizeof(typename Arg::C)
+      return static_cast<long long>(blocks) * Arg::bs * Arg::bs * sizeof(typename Arg::V)
         + 2ll * arg.threads.x * nrhs * sizeof(typename Arg::C);
     }
   };
@@ -214,10 +214,25 @@ namespace quda
       for (int d = 0; d < 4; d++)
         if (Y.X()[d] % 2 != 0) errorQuda("coarse ILU(0): coarse extent %d in direction %d is odd", Y.X()[d], d);
 
-      auto Yh = Y.Location() == QUDA_CPU_FIELD_LOCATION && Y.Order() == QUDA_QDP_GAUGE_ORDER ? nullptr : host_copy(Y);
-      auto Xh = X.Location() == QUDA_CPU_FIELD_LOCATION && X.Order() == QUDA_QDP_GAUGE_ORDER ? nullptr : host_copy(X);
-      const GaugeField &Yr = Yh ? *Yh : Y;
-      const GaugeField &Xr = Xh ? *Xh : X;
+      // half (or quarter) precision links, as with a half-precision multigrid: widen them to single on the device
+      // first; the factorization is FP64 and the factors FP32 either way
+      auto widen = [](const GaugeField &U) {
+        GaugeFieldParam param(U);
+        param.create = QUDA_NULL_FIELD_CREATE;
+        param.setPrecision(QUDA_SINGLE_PRECISION, true);
+        auto w = std::make_unique<GaugeField>(param);
+        w->copy(U);
+        return w;
+      };
+      auto Yw = Y.Precision() < QUDA_SINGLE_PRECISION ? widen(Y) : nullptr;
+      auto Xw = X.Precision() < QUDA_SINGLE_PRECISION ? widen(X) : nullptr;
+      const GaugeField &Ys = Yw ? *Yw : Y;
+      const GaugeField &Xs = Xw ? *Xw : X;
+
+      auto Yh = Ys.Location() == QUDA_CPU_FIELD_LOCATION && Ys.Order() == QUDA_QDP_GAUGE_ORDER ? nullptr : host_copy(Ys);
+      auto Xh = Xs.Location() == QUDA_CPU_FIELD_LOCATION && Xs.Order() == QUDA_QDP_GAUGE_ORDER ? nullptr : host_copy(Xs);
+      const GaugeField &Yr = Yh ? *Yh : Ys;
+      const GaugeField &Xr = Xh ? *Xh : Xs;
 
       std::vector<cdouble> raw;
       switch (Y.Ncolor()) {
@@ -429,11 +444,26 @@ namespace quda
       }
     }
 
+    /** The factors of d in the storage factor_t (float: single, short: half) and their block scales (half only) */
+    template <typename factor_t> struct Factors_ {
+      const complex<factor_t> *l, *u, *dinv;
+      const float *ls, *us, *ds;
+      Factors_(const Device &d)
+      {
+        if constexpr (std::is_same_v<factor_t, short>) {
+          l = d.l_val_h, u = d.u_val_h, dinv = d.dinv_h, ls = d.l_scale, us = d.u_scale, ds = d.dinv_scale;
+        } else {
+          l = d.l_val, u = d.u_val, dinv = d.dinv, ls = us = ds = nullptr;
+        }
+      }
+    };
+
     /** The tensor-core sweeps: one warp of 32 threads per (row, 8 components), threads = rows * bs * 4 */
-    template <typename store_t, int nColor>
+    template <typename store_t, int nColor, typename factor_t>
     void apply_tc_impl(cvector_ref<ColorSpinorField> &out, cvector_ref<const ColorSpinorField> &in, const Device &d,
                        int fp, int rhs0)
     {
+      const Factors_<factor_t> f(d);
       constexpr int bs = 2 * nColor;
       constexpr int threads_per_row = bs / 8 * 32;
       const int nrhs = static_cast<int>(in.size());
@@ -444,8 +474,9 @@ namespace quda
 
       for (int l = 0; l + 1 < static_cast<int>(lp.size()); l++) {
         const int beg = lp[l], rows = lp[l + 1] - beg;
-        CoarseILU0BatchArg<store_t, nColor, Step::lower> arg(in, fp, rows * threads_per_row, d.l_rows + beg, d.l_ptr,
-                                                             d.l_col, d.l_val, d.parity, d.recv, d.y, stride);
+        CoarseILU0BatchArg<store_t, nColor, Step::lower, factor_t> arg(in, fp, rows * threads_per_row, d.l_rows + beg,
+                                                                       d.l_ptr, d.l_col, f.l, d.parity, d.recv, d.y, stride);
+        arg.scale = f.ls;
         arg.src = d.src;
         arg.n_send = d.n_send;
         arg.nrhs_gathered = d.nrhs;
@@ -454,14 +485,16 @@ namespace quda
                                                            rows * 4, nrhs);
       }
       {
-        CoarseILU0BatchArg<store_t, nColor, Step::diag> arg(in, fp, d.n * threads_per_row, nullptr, nullptr, nullptr,
-                                                            d.dinv, d.parity, d.y, d.w, stride);
+        CoarseILU0BatchArg<store_t, nColor, Step::diag, factor_t> arg(in, fp, d.n * threads_per_row, nullptr, nullptr,
+                                                                      nullptr, f.dinv, d.parity, d.y, d.w, stride);
+        arg.scale = f.ds;
         CoarseILU0Launch<decltype(arg), CoarseILU0DiagTC>(in[0], arg, "diag_tc", 0, d.n, nrhs);
       }
       for (int l = 0; l + 1 < static_cast<int>(up.size()); l++) {
         const int beg = up[l], rows = up[l + 1] - beg;
-        CoarseILU0BatchArg<store_t, nColor, Step::upper> arg(outc, fp, rows * threads_per_row, d.u_rows + beg, d.u_ptr,
-                                                             d.u_col, d.u_val, d.parity, d.w, d.y, stride);
+        CoarseILU0BatchArg<store_t, nColor, Step::upper, factor_t> arg(outc, fp, rows * threads_per_row, d.u_rows + beg,
+                                                                       d.u_ptr, d.u_col, f.u, d.parity, d.w, d.y, stride);
+        arg.scale = f.us;
         arg.dst = d.dst;
         CoarseILU0Launch<decltype(arg), CoarseILU0UpperTC>(out[0], arg, "upper_tc", l, rows * 4, nrhs);
       }
@@ -495,10 +528,17 @@ namespace quda
     void apply_batch_nc(cvector_ref<ColorSpinorField> &out, cvector_ref<const ColorSpinorField> &in, const Device &d,
                         int fp, int rhs0, Kernel kernel)
     {
+      if (d.half && kernel != Kernel::tc)
+        errorQuda("coarse ILU(0): half-precision factors are read by the tensor-core kernel (tc) only");
       switch (kernel) {
       case Kernel::batch: apply_batch_impl<store_t, nColor>(out, in, d, fp, rhs0); break;
       case Kernel::split: apply_split_impl<store_t, nColor>(out, in, d, fp, rhs0); break;
-      case Kernel::tc: apply_tc_impl<store_t, nColor>(out, in, d, fp, rhs0); break;
+      case Kernel::tc:
+        if (d.half)
+          apply_tc_impl<store_t, nColor, short>(out, in, d, fp, rhs0);
+        else
+          apply_tc_impl<store_t, nColor, float>(out, in, d, fp, rhs0);
+        break;
       default: errorQuda("coarse ILU(0): kernel %d is not a batched kernel", static_cast<int>(kernel));
       }
     }
@@ -537,6 +577,7 @@ namespace quda
         errorQuda("coarse ILU(0): precisions differ (%d, %d)", in.Precision(), out.Precision());
       checkSubset(in, field_parity);
       checkSubset(out, field_parity);
+      if (d.half) errorQuda("coarse ILU(0): half-precision factors are read by the tensor-core kernel (tc) only");
       switch (in.Precision()) {
       case QUDA_DOUBLE_PRECISION: apply_prec<double>(out, in, d, field_parity, rhs); break;
       case QUDA_SINGLE_PRECISION: apply_prec<float>(out, in, d, field_parity, rhs); break;

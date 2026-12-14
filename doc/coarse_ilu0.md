@@ -6,6 +6,41 @@ Stock QUDA has no ILU; this branch implements one inside QUDA, on QUDA's own fie
 - The factorization runs in double precision on the host (Eigen).
 - The triangular solves are QUDA CUDA kernels, level scheduled: a row is processed one level after the last row it depends on.
 
+## Against SuperLU_DIST and Lupanar: the pzdrive3d_qcd matrix
+
+`coarse_ilu0_test --ilu-bench-pzdrive N` builds the matrix of SuperLU_DIST's `pzdrive3d_qcd` example and times N applications of both triangular solves (full operator, `tc` kernel) with 1, 8, 16 and 32 right-hand sides, in both scopes on several ranks:
+
+- 8×8×8×16 sites, 64×64 real blocks (Nvec 32): n = 524,288, 301,989,888 nonzeros, the size of the level-1 operator of a 32³×64 lattice with 4⁴ blocking;
+- the diagonal block has 1 on its diagonal and 1e-5 off it, the 8 periodic neighbour blocks 1e-5 and 1e-10;
+- in this test, X and Y carry those blocks and κ = −1.
+
+**Same matrix.** The matrix this test assembles was written out with `QUDA_COARSE_ILU0_DUMP` (one rank) and checked entry by entry against the generator of `pzdrive3d_qcd` (`tests/coarse_ilu0_check_pzdrive.py`): the same pattern (every row its diagonal block and its 8 periodic neighbours, lexicographic order), the same values up to the single-precision storage of the links (at most 2.5e-8 relative), no imaginary parts. The dependency levels are those of SuperLU_DIST's solve on this matrix: 37 per triangle.
+
+**Results** (A100 80 GB, CUDA 12.9, one node; ms per call; QUDA: 20 calls, one allocation; SuperLU_DIST, after its nine solve commits, and Lupanar: the numbers of their comparison page):
+
+| right-hand sides | QUDA 1 GPU, single / half factors | SuperLU_DIST 1 GPU | Lupanar 1 GPU | QUDA 4 GPUs, global, GPU-direct gather, single / half | SuperLU_DIST 4 GPUs (4×1×1) | Lupanar 4 GPUs (1×1×2×2) |
+|---|---|---|---|---|---|---|
+| 1 | 2.90 / 2.43 | 6.37 | 13.26 | 3.01 / 2.54 | 5.88 | 20.52 |
+| 8 | 3.39 / 2.68 | 7.86 | 14.02 | 3.64 / 2.96 | 7.38 | 21.48 |
+| 16 | 6.78 / 5.36 | 13.83 | 24.38 | 7.16 / 5.85 | 12.09 | 38.91 |
+| 32 | 13.54 / 10.72 | 25.13 | 44.52 | 14.27 / 11.63 | 21.03 | 70.78 |
+
+Charts: https://claude.ai/artifact/Q9d8cNK1nnH1REgswkCiAr
+
+- **Redundant, not distributed.** On 4 GPUs, QUDA's global scope gathers the right-hand sides and then every GPU solves the whole system with its own copy of the factors (2.3 GB in FP32). SuperLU_DIST and Lupanar distribute the factors and the solve over the GPUs. On one node the redundant solve wins because the matrix fits on each GPU and no level waits for another GPU; it does not scale in memory.
+- **What differs.** SuperLU_DIST and Lupanar take the matrix itself as the L and U factors (`-solveonly=1`); QUDA computes its ILU(0) and solves with those factors. The pattern and the levels are the same, so the solve costs compare; the solutions do not. SuperLU_DIST works in FP64 throughout; QUDA stores the factors in FP32 or half and sums in FP64. SuperLU_DIST's time is the whole `pzgssvx3d` call, including the redistribution of B and the permutations.
+- **The gather.** With the default host gather, 4 GPUs take 10.3 ms at 8 right-hand sides. With `QUDA_COARSE_ILU0_GDR=1` (this run: cray-mpich 9.1.0 with the GTL of 9.0.1, whose CUDA runtime matches CUDA 12.9), 3.6 ms. Both gathers give bitwise-identical results; the unit tests pass with both.
+- **In a multigrid solve (chroma, 1 node)** the device gather saves about 0.25 ms per application of the global coarsest ILU (512 sites). But `MPICH_GPU_SUPPORT_ENABLED=1`, which the device gather needs, slowed the rest of QUDA by about 6% on that node, which cancels the gain.
+
+To reproduce, on one node:
+```bash
+coarse_ilu0_test --ilu-bench-pzdrive 20                                    # 1 GPU
+srun -n 4 coarse_ilu0_test --ilu-bench-pzdrive 20 --gridsize 1 1 2 2      # 4 GPUs, host gather
+QUDA_COARSE_ILU0_GDR=1 MPICH_GPU_SUPPORT_ENABLED=1 srun -n 4 ...           # 4 GPUs, device gather (GTL linked)
+QUDA_COARSE_ILU0_FACTOR_PRECISION=half ...                                  # half factors
+QUDA_COARSE_ILU0_DUMP=pz coarse_ilu0_test --ilu-bench-pzdrive 1 && python3 tests/coarse_ilu0_check_pzdrive.py pz_n8192_bs64.bin
+```
+
 ## What it does
 
 | use | option | what happens |
@@ -24,9 +59,11 @@ Details:
 - **Several right-hand sides at once.** The right-hand sides of a multi-RHS solve (for example 8, as with MGProton's `<max_rhs>8</max_rhs>`) are solved together, not one after the other:
   - one call of the preconditioner takes all of them;
   - every level of the triangular solves is one launch for up to 8 right-hand sides, so the factors are read once per 8;
-  - in the global scope, the gather is done once per call for all of them: one pack launch per 8 right-hand sides, one device-to-host copy, one host allgather, one upload.
+  - in the global scope, the gather is done once per call for all of them: one pack launch per 8 right-hand sides, then one allgather (through the host by default, see below).
+- **Factor precision.** The factorization is FP64 on the host. On the GPU the factors are stored in complex single precision, or, with half-precision coarse links (a half-precision multigrid), in complex half precision: 16-bit fixed point as QUDA's half-precision links, with one scale per block, since the blocks of L, U and D⁻¹ span many orders of magnitude. `QUDA_COARSE_ILU0_FACTOR_PRECISION=single|half` overrides the default. Half factors are read by the `tc` kernel only. Half-precision coarse fields are converted to single around each application.
+- **Gather of the global scope.** By default: device-to-host copy, host allgather, upload. With `QUDA_COARSE_ILU0_GDR=1` the allgather moves the device buffers directly; this needs a GPU-aware MPI (cray-mpich: linked with its GTL library, `MPICH_GPU_SUPPORT_ENABLED=1`). Unset, it follows `QUDA_ENABLE_GDR`. `QUDA_ENABLE_GDR=1` also moves QUDA's own halo exchange to GPU-aware MPI, which is why the ILU has its own switch.
 - **Kernels** (`QUDA_COARSE_ILU0_KERNEL`), all on the same factors:
-  - `tc` (default when QUDA is built for sm_80 or later): the block products on the tensor cores, FP64 `mma.sync.m8n8k4` as in LUPANAR, one warp per row and 8 components; FP32 factors and vectors, FP64 sums;
+  - `tc` (default when QUDA is built for sm_80 or later): the block products on the tensor cores, FP64 `mma.sync.m8n8k4` as in LUPANAR, one warp per row and 8 components; FP32 (or half) factors, FP32 vectors, FP64 sums;
   - `split` (default for older builds): every block product split over 8 threads per component, with a warp reduction; FP32 arithmetic;
   - `batch` and `perrhs`: one thread per component, batched or one right-hand side per launch, kept for comparison.
 - **Lifetime.** The factors are rebuilt whenever the multigrid rebuilds the coarse operators (setup, `updateMultigridQuda`).
@@ -222,8 +259,8 @@ Both also have the same level structure: 17 + 17 levels, widest 62 rows.
 - **Backends and sizes.**
   - CUDA only; HIP and SYCL were not built or tested.
   - Coarse blocks of 48 and 64 only (Nvec 24, 32).
-  - Coarse fields in single or double precision; half precision is not supported.
-- **Arithmetic and ordering.** Lexicographic site order only. The factorization is FP64; the factors are stored in FP32; the sweeps sum in FP32 (`split`, `batch`, `perrhs`) or FP64 (`tc`).
+  - Coarse fields in double, single or half precision (half fields are converted to single around each application).
+- **Arithmetic and ordering.** Lexicographic site order only. The factorization is FP64; the factors are stored in FP32, or half for half-precision links (`tc` only); the sweeps sum in FP32 (`split`, `batch`, `perrhs`) or FP64 (`tc`).
 - **Tensor-core kernel.** CUDA only, warps of 32 threads. It uses FP64 `mma.sync`, which needs sm_80 or later. Builds for older GPUs default to `split`; there `tc` falls back to a warp-shuffle emulation, which was neither compiled nor run.
 - **Where it applies.**
   - Not on the fine level.
@@ -231,7 +268,7 @@ Both also have the same level structure: 17 + 17 levels, widest 62 rows.
   - GCR is required as the coarsest solver.
 - **Global scope.**
   - Every GPU stores the factors of the whole coarsest operator: 144 MB for 512 sites with 64×64 blocks, growing linearly with the global coarse volume.
-  - Every application does a host-side allgather of the right-hand sides.
+  - Every application gathers the right-hand sides of all ranks: through the host by default, or directly between the GPUs with `QUDA_COARSE_ILU0_GDR=1` and a GPU-aware MPI.
   - It is meant for small coarsest grids.
 - **Setup.** The host factorization takes about 1.4 s for 512 sites with 64×64 blocks, and is redone at every multigrid update.
 - **Tested configurations.** CUDA 12.9 on A100, with and without MPI; 1, 4 and 16 GPUs. The QMP communicator backend got `comm_allgather` but was not tested.
@@ -243,12 +280,12 @@ Both also have the same level structure: 17 + 17 levels, widest 62 rows.
 ## Next steps (performance, not done yet)
 
 1. **Fewer sequential levels.** The lexicographic order gives 17 + 17 levels on a 4³×8 lattice, and each level is one launch. A parallel ordering (multi-color or nested dissection) would cut that, at the price of a different, possibly weaker, ILU(0).
-2. **Fewer launches per call.** Run the whole sweep as one cooperative kernel with a grid-wide synchronization between levels, as LUPANAR does, or capture the level sequence in a CUDA graph. Now each level is its own launch.
+2. **Fewer launches per call.** Tried and dropped: the whole application as one cooperative kernel with a grid-wide synchronization between levels, as LUPANAR does, was 5% slower than one launch per level at its best grid size (1 node, 8 right-hand sides). The gaps between launches are about 1 µs, 4% of an application, and a grid-wide synchronization costs more. A CUDA graph would remove at most those 4%.
 3. **More parallelism per level in the `tc` kernel.**
    - A level of the 4³×8 operator has about 30 rows. That is about 240 warps for 108 SMs, each walking the blocks of its row one after the other.
    - A call streams the 144 MB of factors at about a tenth of the A100's memory bandwidth.
    - Splitting the blocks of a row over several warps, with a shared-memory reduction, would add memory-level parallelism.
-4. **Gather on the device.** Replace the host allgather of the global scope with GPU-aware MPI or NCCL, or skip it with an owner-computes distributed triangular solve.
+4. **Gather on the device.** Done with GPU-aware MPI (`QUDA_COARSE_ILU0_GDR=1`). A gather by CUDA IPC within a node, as QUDA's halo exchange does, would avoid the cost of `MPICH_GPU_SUPPORT_ENABLED=1`; an owner-computes distributed triangular solve would avoid the gather.
 5. **A cheaper setup.** Factor on the GPU, or keep the factors when the coarse operator has not changed.
 6. **Better fits for the coarse problem.**
    - Domain blocks smaller than a rank for the block-Jacobi scope.

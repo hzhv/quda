@@ -290,9 +290,11 @@ namespace quda
     level_ilu0 = new CoarseILU0(*param.matSmooth, *full, param.B[0], *param_level_ilu0, check, ilu0::Scope::local);
     level_ilu0->setTraceRole("s" + std::to_string(param.level) + "_ilu0"); // used by the smoother (and nv<level> at setup)
     if (check) {
+      // half-precision coarse links (a half-precision multigrid): the operators differ by their rounding
+      const double vtol = full->getY(QUDA_CUDA_FIELD_LOCATION).Precision() < QUDA_SINGLE_PRECISION ? 1e-3 : 1e-5;
       const double e = level_ilu0->verifyOperator(param.B[0]);
-      if (!(e <= 1e-5))
-        errorQuda("level %d ILU(0): assembled operator differs from DiracCoarse::M (%e)", param.level, e);
+      if (!(e <= vtol))
+        errorQuda("level %d ILU(0): assembled operator differs from DiracCoarse::M (%e > %e)", param.level, e, vtol);
       if (level_ilu0->pcParity() >= 0) {
         level_ilu0->verifySchur(param.B[0]);
         level_ilu0->verifyOrder(param.B[0]);
@@ -783,14 +785,18 @@ namespace quda
         coarse_ilu0 = new CoarseILU0(mat_ilu, *full, r_coarse[0], *param_coarse_solver, check, scope);
         coarse_ilu0->setTraceRole("c" + std::to_string(param.level) + "_ilu0");
         if (check) {
+          // half-precision coarse links (a half-precision multigrid): DiracCoarsePC::M uses Yhat stored in half
+          // precision, so it differs from the Schur complement of the assembled (single) operator by its rounding
+          const double vtol = full->getY(QUDA_CUDA_FIELD_LOCATION).Precision() < QUDA_SINGLE_PRECISION ? 1e-3 : 1e-5;
           const double e = coarse_ilu0->verifyOperator(r_coarse[0]);
-          if (!(e <= 1e-5)) errorQuda("coarse ILU(0): assembled operator differs from DiracCoarse::M (%e > 1e-5)", e);
+          if (!(e <= vtol))
+            errorQuda("coarse ILU(0): assembled operator differs from DiracCoarse::M (%e > %e)", e, vtol);
           if (coarse_matpc) {
             const double es = coarse_ilu0->verifySchur(r_coarse[0]);
-            if (!(es <= 1e-5))
+            if (!(es <= vtol))
               errorQuda("coarse ILU(0): DiracCoarsePC::M differs from the Schur complement of the assembled operator"
-                        " (%e > 1e-5)",
-                        es);
+                        " (%e > %e)",
+                        es, vtol);
             const auto eo = coarse_ilu0->verifyOrder(r_coarse[0]);
             const int m = static_cast<int>(coarse_ilu0->normalization());
             for (int k = 0; k < 3; k++)
@@ -802,8 +808,10 @@ namespace quda
           // only reported here (the unit test bounds it on a well-conditioned operator)
           const auto ea = coarse_ilu0->verifyApply(r_coarse[0]);
           if (!(ea[1] == ea[1]) || !(ea[0] == ea[0])) errorQuda("coarse ILU(0): GPU application is not finite");
-          if (ea[0] > 1e-4 || ea[1] > 1e-4)
-            warningQuda("coarse ILU(0): GPU application vs the host factors: %e, %e (> 1e-4)", ea[0], ea[1]);
+          // half-precision factors (16-bit fixed point) round every entry to ~1.5e-5 of its block's largest
+          const double atol = coarse_ilu0->factorPrecision() == ilu0::FactorPrecision::half ? 1e-2 : 1e-4;
+          if (ea[0] > atol || ea[1] > atol)
+            warningQuda("coarse ILU(0): GPU application vs the host factors: %e, %e (> %g)", ea[0], ea[1], atol);
         }
         popOutputPrefix();
 

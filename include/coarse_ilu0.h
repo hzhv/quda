@@ -32,7 +32,8 @@
    With U = D Ut (D the diagonal blocks of U, Ut unit upper), z = (L U)^{-1} r is applied on the GPU in
    three steps: the level-scheduled lower solve L y = r, w = D^{-1} y, and the level-scheduled upper
    solve Ut z = w (a row is one level after the last row it depends on; each level is one launch). The
-   factors are stored and both solves are done in complex single precision; the fields are single or double.
+   factors are stored in complex single precision, or, as the links of a half-precision multigrid, in complex half
+   precision (16-bit fixed point, one scale per block; ilu0::FactorPrecision); the fields are single or double.
 
    Even-odd coarse solves (DiracCoarsePC, QUDA_MATPC_SOLUTION): the factors are those of the full A, and the
    preconditioner of the Schur system on parity p is built from B_p, the parity-p block of (L U)^{-1} (see
@@ -125,6 +126,15 @@ namespace quda
     enum class Kernel { perrhs, batch, split, tc };
 
     /**
+       The storage of the factors on the GPU (the factorization is in double on the host either way): complex single,
+       or complex half as QUDA's half-precision coarse links (16-bit fixed point), block-float: every bs x bs block
+       has its own scale, its largest |Re| or |Im| maps to 32767. Default: half when the coarse links are half
+       (a half-precision multigrid), single otherwise; QUDA_COARSE_ILU0_FACTOR_PRECISION=single|half overrides it.
+       Half factors are read by the tensor-core kernel (tc) only.
+     */
+    enum class FactorPrecision { single, half };
+
+    /**
        The default kernel: tc where the build targets the tensor cores (CUDA, sm_80 or later; QUDA does not run on a GPU
        older than the build's), split otherwise
      */
@@ -196,7 +206,10 @@ namespace quda
       const int *l_rows = nullptr;                  ///< rows of the lower solve, level after level
       const int *u_ptr = nullptr, *u_col = nullptr; ///< strictly upper blocks of Ut, block CSR
       const int *u_rows = nullptr;                  ///< rows of the upper solve, level after level
-      const complex<float> *l_val = nullptr, *u_val = nullptr, *dinv = nullptr;
+      const complex<float> *l_val = nullptr, *u_val = nullptr, *dinv = nullptr; ///< single factors
+      bool half = false; ///< the factors are half: l_val_h, u_val_h, dinv_h and their block scales
+      const complex<short> *l_val_h = nullptr, *u_val_h = nullptr, *dinv_h = nullptr;
+      const float *l_scale = nullptr, *u_scale = nullptr, *dinv_scale = nullptr; ///< one per block
       complex<float> *y = nullptr, *w = nullptr;                             ///< workspace, n * bs values each
       const std::vector<int> *l_level_ptr = nullptr, *u_level_ptr = nullptr; ///< host: level offsets in l_rows, u_rows
       // global factors on several ranks (otherwise all nullptr)
@@ -284,6 +297,9 @@ namespace quda
     device_vector<complex<float>> l_val;     ///< strictly lower blocks of L, column-major
     device_vector<complex<float>> u_val;     ///< strictly upper blocks of Ut = D^{-1} U, column-major
     device_vector<complex<float>> dinv;      ///< D^{-1}, column-major
+    ilu0::FactorPrecision factor_prec = ilu0::FactorPrecision::single;
+    device_vector<complex<short>> l_val_h, u_val_h, dinv_h; ///< half factors (instead of l_val, u_val, dinv)
+    device_vector<float> l_scale, u_scale, dinv_scale;      ///< half factors: the scale of every block
     mutable device_vector<complex<float>> y; ///< workspace: y = L^{-1} r, then z
     mutable device_vector<complex<float>> w; ///< workspace: w = D^{-1} y
     std::vector<int> l_level_ptr, u_level_ptr;
@@ -367,6 +383,8 @@ namespace quda
     /** The mg_trace role of the applications (default "ilu0"), e.g. c1_ilu0, s1_ilu0 */
     void setTraceRole(const std::string &role) { trace_role = role; }
     ilu0::Kernel applyKernel() const { return kernel; }
+    /** The storage of the factors on the GPU */
+    ilu0::FactorPrecision factorPrecision() const { return factor_prec; }
     /** @return sites of the factors */
     int sites() const { return n; }
 

@@ -33,6 +33,10 @@
 // blocks 4^4 and 2^4), blocks 64 x 64, even-odd symmetric: N calls of 1 and of 8 right-hand sides with each
 // application kernel (one sweep per right-hand side, batched, split batched, tensor-core sweeps), on the same factors
 // (outputs compared), both scopes on several ranks; for profiles (nsys) and the A/B.
+// --ilu-bench-pzdrive N: time the full (not even-odd) application on the matrix of SuperLU_DIST's pzdrive3d_qcd
+// (8 x 8 x 8 x 16 sites, blocks 64 x 64, real: diagonal blocks 1 on the diagonal and 1e-5 off it, the 8 neighbour
+// blocks 1e-5 and 1e-10, periodic), N calls of 1, 8, 16 and 32 right-hand sides with the tensor-core sweeps, both
+// scopes on several ranks; QUDA_COARSE_ILU0_FACTOR_PRECISION picks single or half factors.
 // Exit code: the number of failed checks.
 #include <cmath>
 #include <complex>
@@ -61,6 +65,9 @@ using namespace quda;
 using cd = std::complex<double>;
 
 static int failures = 0;
+
+// the links of pzdrive3d_qcd instead of random ones (Fixture::y_entry, x_entry); with kappa = -1 the hops are +Y
+static bool pzdrive_links = false;
 
 static void check(bool ok, const std::string &what, double value, double bound)
 {
@@ -361,12 +368,14 @@ template <int nColor> struct Fixture {
 
   std::complex<float> y_entry(int g, int d, int e) const
   {
+    if (pzdrive_links) return std::complex<float>(e / bs == e % bs ? 1e-5f : 1e-10f, 0.0f);
     return std::complex<float>(sy * keyed_normal(field_key(seed, g, d, e, 0)),
                                sy * keyed_normal(field_key(seed, g, d, e, 1)));
   }
 
   std::complex<float> x_entry(int g, int e) const
   {
+    if (pzdrive_links) return std::complex<float>(e / bs == e % bs ? 1.0f : 1e-5f, 0.0f);
     return std::complex<float>((e / bs == e % bs ? 4.0 : 0.0) + sx * keyed_normal(field_key(seed, g, 8, e, 0)),
                                sx * keyed_normal(field_key(seed, g, 8, e, 1)));
   }
@@ -1389,12 +1398,75 @@ template <int nColor> void bench(const std::array<int, 4> &Lg, int ncalls)
   }
 }
 
+/** The full application (L U)^{-1} r on the pzdrive3d_qcd matrix, as SuperLU_DIST and lupanar_cuda_qcd solve it */
+template <int nColor> void bench_pzdrive(const std::array<int, 4> &Lg, int ncalls)
+{
+  pzdrive_links = true;
+  Fixture<nColor> f(Lg, -1.0, 51, 0.0, 0.0, false, true);
+  ColorSpinorParam fp(*f.meta);
+  fp.create = QUDA_ZERO_FIELD_CREATE;
+  constexpr int nmax = 32;
+  std::vector<ColorSpinorField> in, out;
+  resize(in, nmax, fp);
+  resize(out, nmax, fp);
+  std::mt19937_64 gen(51 + 7919ul * comm_rank());
+  std::normal_distribution<double> gn(0.0, 1.0);
+  for (auto &x : in) {
+    std::vector<cd> v(static_cast<size_t>(f.n) * 2 * nColor);
+    for (auto &z : v) z = cd(gn(gen), gn(gen));
+    f.put(x, v);
+  }
+  printfQuda("\n==== bench pzdrive3d_qcd: %dx%dx%dx%d, blocks %d, full application, %d ranks, %d calls per case ====\n",
+             Lg[0], Lg[1], Lg[2], Lg[3], 2 * nColor, comm_size(), ncalls);
+  std::vector<ilu0::Scope> scopes = {ilu0::Scope::local};
+  if (comm_size() > 1) scopes.push_back(ilu0::Scope::global);
+  for (auto scope : scopes) {
+    SolverParam sp;
+    CoarseILU0 ilu(*f.mat, *f.dirac, *f.meta, sp, false, scope);
+    ilu.setKernel(ilu0::Kernel::tc);
+    const char *sname = scope == ilu0::Scope::global ? "global" : (comm_size() > 1 ? "local (block Jacobi)" : "local");
+    for (int nrhs : {1, 8, 16, 32}) {
+      vector_ref<const ColorSpinorField> i(in.begin(), in.begin() + nrhs);
+      vector_ref<ColorSpinorField> o(out.begin(), out.begin() + nrhs);
+      for (int c = 0; c < 3; c++) ilu(o, i); // tuning and warm-up
+      qudaDeviceSynchronize();
+      comm_barrier();
+      host_timer_t timer;
+      timer.start();
+      for (int c = 0; c < ncalls; c++) ilu(o, i);
+      qudaDeviceSynchronize();
+      timer.stop();
+      double ms = 1e3 * timer.last() / ncalls;
+      comm_allreduce_max(ms);
+      printfQuda("BENCH pzdrive scope %-20s factors %-6s nrhs %2d tensor-core sweeps %.4f ms per call, %.4f ms per right-hand side\n",
+                 sname, ilu.factorPrecision() == ilu0::FactorPrecision::half ? "half" : "single", nrhs, ms, ms / nrhs);
+      // no host factors are kept here: only check that the output is finite and nonzero
+      std::vector<cd> z;
+      f.get(o[0], z);
+      double zmax = 0.0;
+      bool finite = true;
+      for (auto &v : z) {
+        finite = finite && std::isfinite(v.real()) && std::isfinite(v.imag());
+        zmax = std::max(zmax, std::abs(v));
+      }
+      check(finite && zmax > 0.0, std::string("bench pzdrive ") + sname + ", " + std::to_string(nrhs) + " rhs: finite, nonzero output");
+      double zsum = 0.0; // the same on every run of the same factors: compares the host and GPU-aware gathers
+      for (auto &v : z) zsum += std::abs(v);
+      comm_allreduce_sum(zsum);
+      printfQuda("BENCH pzdrive scope %-20s nrhs %2d checksum %.17g\n", sname, nrhs, zsum);
+    }
+    ilu.printStats();
+  }
+}
+
 int main(int argc, char **argv)
 {
   auto app = make_app();
-  int ilu_bench = 0;
+  int ilu_bench = 0, ilu_bench_pzdrive = 0;
   app->add_option("--ilu-bench", ilu_bench,
                   "Only time the coarse ILU(0) application: this many calls per case (default 0: run the tests)");
+  app->add_option("--ilu-bench-pzdrive", ilu_bench_pzdrive,
+                  "Only time the ILU(0) application on the pzdrive3d_qcd matrix: this many calls per case");
   try {
     app->parse(argc, argv);
   } catch (const CLI::ParseError &e) {
@@ -1404,6 +1476,13 @@ int main(int argc, char **argv)
   initQuda(device_ordinal);
   setVerbosity(QUDA_SUMMARIZE);
 
+  if (ilu_bench_pzdrive > 0) {
+    bench_pzdrive<32>({8, 8, 8, 16}, ilu_bench_pzdrive);
+    printfQuda("\ncoarse_ilu0_test: %d failed checks\n", failures);
+    endQuda();
+    finalizeComms();
+    return failures;
+  }
   if (ilu_bench > 0) {
     bench<32>({4, 4, 4, 8}, ilu_bench);
     printfQuda("\ncoarse_ilu0_test: %d failed checks\n", failures);

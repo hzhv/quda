@@ -1,5 +1,6 @@
 #pragma once
 
+#include <type_traits>
 #include <quda_define.h>
 #include <color_spinor_field_order.h>
 #include <kernel.h>
@@ -36,6 +37,7 @@ namespace quda
   template <typename store_t, int nColor_, ilu0::Step step_> struct CoarseILU0Arg : kernel_param<> {
     using real = typename mapper<store_t>::type;
     using C = complex<float>;
+    using V = C; ///< the stored factors (single only)
     static constexpr int nSpin = 2;
     static constexpr int nColor = nColor_;
     static constexpr int bs = nSpin * nColor;
@@ -175,9 +177,12 @@ namespace quda
      The workspace holds the right-hand sides one after the other (stride n * bs). ilu0::max_batch is in coarse_ilu0.h.
    */
 
-  template <typename store_t, int nColor_, ilu0::Step step_> struct CoarseILU0BatchArg : kernel_param<> {
+  template <typename store_t, int nColor_, ilu0::Step step_, typename factor_t = float>
+  struct CoarseILU0BatchArg : kernel_param<> {
     using real = typename mapper<store_t>::type;
     using C = complex<float>;
+    using V = complex<factor_t>; ///< the stored factors: complex single, or complex half (16-bit fixed point)
+    static constexpr bool half_factors = std::is_same_v<factor_t, short>;
     static constexpr int nSpin = 2;
     static constexpr int nColor = nColor_;
     static constexpr int bs = nSpin * nColor;
@@ -191,7 +196,8 @@ namespace quda
     const int *rows;
     const int *ptr;
     const int *col;
-    const C *val;
+    const V *val;
+    const float *scale = nullptr; ///< half factors: the value of 1 in every block (one per block of val)
     const int *parity;
     const C *in;   ///< diag: y; upper: w; lower: the gathered right-hand sides (or nullptr)
     C *out;        ///< lower: y; diag: w; upper: z
@@ -203,7 +209,7 @@ namespace quda
     int rhs0 = 0;          ///< the first of this batch in the gathered buffer
 
     CoarseILU0BatchArg(cvector_ref<const ColorSpinorField> &fields, int field_parity, unsigned int threads,
-                       const int *rows, const int *ptr, const int *col, const C *val, const int *parity, const C *in,
+                       const int *rows, const int *ptr, const int *col, const V *val, const int *parity, const C *in,
                        C *out, size_t stride) :
       kernel_param(dim3(threads, 1, 1)),
       nrhs(static_cast<int>(fields.size())),
@@ -514,7 +520,9 @@ namespace quda
      B[t][g] = Re or Im x_g[b0 + t] (zero for g >= nrhs): Re += Re B Re x - Im B Im x, Im += Re B Im x + Im B Re x,
      each term in its own accumulator so that the four chains are independent. The accumulator of lane (g, t) is
      component 8 tile + g of right-hand sides 2t and 2t + 1. The single-precision factors and vectors are exact in
-     FP64, and the sums are in FP64, rounded to single precision when stored. Before sm_80 the products are emulated
+     FP64, and the sums are in FP64, rounded to single precision when stored. Half factors (factor_t = short, as QUDA's
+     half-precision coarse links: 16-bit fixed point) are block-float: value = stored integer x the scale of the block,
+     exact in FP64 too. Before sm_80 the products are emulated
      with warp shuffles (same fragments, same results up to the order of the FP64 sums). Device only, CUDA only, warps
      of 32 threads; the warps of a launch are full (threads = rows * bs * 4, blocks of whole warps).
    */
@@ -583,22 +591,106 @@ namespace quda
   /** acc += sum_b B[a][b] x_k[b] for the tile of the warp: B a block, B[b * bs + a]; x the right-hand sides,
       x[k * stride + b] */
   template <typename Arg>
-  __device__ __host__ inline void tc_product(CoarseILU0TCAcc &acc, const typename Arg::C *B, const typename Arg::C *x,
-                                             const CoarseILU0TCIndex<Arg> &t, const Arg &arg)
+  __device__ __host__ inline void tc_product(CoarseILU0TCAcc &acc, const typename Arg::V *B, const typename Arg::C *x,
+                                             const CoarseILU0TCIndex<Arg> &t, const Arg &arg, int q)
   {
     constexpr int bs = Arg::bs;
     static_assert(bs % 8 == 0, "the block size must be a multiple of 8");
-    const typename Arg::C *Bt = B + 8 * t.tile + t.g;
+    const typename Arg::V *Bt = B + 8 * t.tile + t.g;
     const typename Arg::C *xg = x + t.g * arg.stride;
     const bool live = t.g < arg.nrhs;
+    const double s = Arg::half_factors ? static_cast<double>(arg.scale[q]) : 1.0; // block q of val
 #pragma unroll
     for (int b0 = 0; b0 < bs; b0 += 4) {
-      const typename Arg::C Bv = Bt[(b0 + t.t) * bs];
+      const typename Arg::V Bv = Bt[(b0 + t.t) * bs];
+      const double br = Arg::half_factors ? s * Bv.real() : static_cast<double>(Bv.real());
+      const double bi = Arg::half_factors ? s * Bv.imag() : static_cast<double>(Bv.imag());
       const typename Arg::C xv = live ? xg[b0 + t.t] : typename Arg::C(0.0f, 0.0f);
-      ilu0_mma(acc.rr[0], acc.rr[1], Bv.real(), xv.real(), t.lane);
-      ilu0_mma(acc.ii[0], acc.ii[1], Bv.imag(), xv.imag(), t.lane);
-      ilu0_mma(acc.ri[0], acc.ri[1], Bv.real(), xv.imag(), t.lane);
-      ilu0_mma(acc.ir[0], acc.ir[1], Bv.imag(), xv.real(), t.lane);
+      ilu0_mma(acc.rr[0], acc.rr[1], br, xv.real(), t.lane);
+      ilu0_mma(acc.ii[0], acc.ii[1], bi, xv.imag(), t.lane);
+      ilu0_mma(acc.ri[0], acc.ri[1], br, xv.imag(), t.lane);
+      ilu0_mma(acc.ir[0], acc.ir[1], bi, xv.real(), t.lane);
+    }
+  }
+
+  /** The lower sweep of one row: rows points at the rows of the level being solved (row t.r of the level) */
+  template <typename Arg> __device__ __host__ inline void lower_tc(const Arg &arg, const int *rows, int tid)
+  {
+    constexpr int bs = Arg::bs;
+    const CoarseILU0TCIndex<Arg> t(tid);
+    const int i = rows[t.r];
+    CoarseILU0TCAcc acc;
+    for (int q = arg.ptr[i]; q < arg.ptr[i + 1]; q++)
+      tc_product(acc, arg.val + static_cast<size_t>(q) * bs * bs, arg.out + static_cast<size_t>(arg.col[q]) * bs, t,
+                 arg, q);
+
+    const int a = t.a(), sp = a / Arg::nColor, c = a - sp * Arg::nColor;
+    const int p = arg.parity[i];
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+      const int k = 2 * t.t + j;
+      if (k >= arg.nrhs) continue;
+      complex<double> ri(0.0, 0.0);
+      if (arg.in) {
+        const int g = arg.src[i];
+        if (g >= 0) {
+          const int rank = g / arg.n_send, slot = g - rank * arg.n_send;
+          const typename Arg::C v
+            = arg.in[((static_cast<size_t>(rank) * arg.nrhs_gathered + arg.rhs0 + k) * arg.n_send + slot) * bs + a];
+          ri = complex<double>(v.real(), v.imag());
+        }
+      } else if (arg.field_parity < 0 || p == arg.field_parity) {
+        const complex<typename Arg::real> v = arg.field[k](arg.field_parity < 0 ? p : 0, i >> 1, sp, c);
+        ri = complex<double>(v.real(), v.imag());
+      }
+      const complex<double> y = ri - acc(j);
+      arg.out[k * arg.stride + static_cast<size_t>(i) * bs + a] = typename Arg::C(y.real(), y.imag());
+    }
+  }
+
+  /** The block-diagonal multiply of one site (t.r) */
+  template <typename Arg> __device__ __host__ inline void diag_tc(const Arg &arg, int tid)
+  {
+    constexpr int bs = Arg::bs;
+    const CoarseILU0TCIndex<Arg> t(tid);
+    const int i = t.r;
+    CoarseILU0TCAcc acc;
+    tc_product(acc, arg.val + static_cast<size_t>(i) * bs * bs, arg.in + static_cast<size_t>(i) * bs, t, arg, i);
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+      const int k = 2 * t.t + j;
+      if (k < arg.nrhs) {
+        const complex<double> w = acc(j);
+        arg.out[k * arg.stride + static_cast<size_t>(i) * bs + t.a()] = typename Arg::C(w.real(), w.imag());
+      }
+    }
+  }
+
+  /** The upper sweep of one row: rows points at the rows of the level being solved */
+  template <typename Arg> __device__ __host__ inline void upper_tc(const Arg &arg, const int *rows, int tid)
+  {
+    constexpr int bs = Arg::bs;
+    const CoarseILU0TCIndex<Arg> t(tid);
+    const int i = rows[t.r];
+    CoarseILU0TCAcc acc;
+    for (int q = arg.ptr[i]; q < arg.ptr[i + 1]; q++)
+      tc_product(acc, arg.val + static_cast<size_t>(q) * bs * bs, arg.out + static_cast<size_t>(arg.col[q]) * bs, t,
+                 arg, q);
+
+    const int a = t.a(), sp = a / Arg::nColor, c = a - sp * Arg::nColor;
+    const int p = arg.parity[i];
+    const int l = arg.dst ? arg.dst[i] : i;
+    const bool write = l >= 0 && (arg.field_parity < 0 || p == arg.field_parity);
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+      const int k = 2 * t.t + j;
+      if (k >= arg.nrhs) continue;
+      const typename Arg::C w = arg.in[k * arg.stride + static_cast<size_t>(i) * bs + a];
+      const complex<double> zd = complex<double>(w.real(), w.imag()) - acc(j);
+      const typename Arg::C z(zd.real(), zd.imag());
+      arg.out[k * arg.stride + static_cast<size_t>(i) * bs + a] = z;
+      if (write)
+        arg.field[k](arg.field_parity < 0 ? p : 0, l >> 1, sp, c) = complex<typename Arg::real>(z.real(), z.imag());
     }
   }
 
@@ -606,96 +698,21 @@ namespace quda
     const Arg &arg;
     constexpr CoarseILU0LowerTC(const Arg &arg) : arg(arg) { }
     static constexpr const char *filename() { return KERNEL_FILE; }
-
-    __device__ __host__ inline void operator()(int tid)
-    {
-      constexpr int bs = Arg::bs;
-      const CoarseILU0TCIndex<Arg> t(tid);
-      const int i = arg.rows[t.r];
-      CoarseILU0TCAcc acc;
-      for (int q = arg.ptr[i]; q < arg.ptr[i + 1]; q++)
-        tc_product(acc, arg.val + static_cast<size_t>(q) * bs * bs, arg.out + static_cast<size_t>(arg.col[q]) * bs, t,
-                   arg);
-
-      const int a = t.a(), sp = a / Arg::nColor, c = a - sp * Arg::nColor;
-      const int p = arg.parity[i];
-#pragma unroll
-      for (int j = 0; j < 2; j++) {
-        const int k = 2 * t.t + j;
-        if (k >= arg.nrhs) continue;
-        complex<double> ri(0.0, 0.0);
-        if (arg.in) {
-          const int g = arg.src[i];
-          if (g >= 0) {
-            const int rank = g / arg.n_send, slot = g - rank * arg.n_send;
-            const typename Arg::C v
-              = arg.in[((static_cast<size_t>(rank) * arg.nrhs_gathered + arg.rhs0 + k) * arg.n_send + slot) * bs + a];
-            ri = complex<double>(v.real(), v.imag());
-          }
-        } else if (arg.field_parity < 0 || p == arg.field_parity) {
-          const complex<typename Arg::real> v = arg.field[k](arg.field_parity < 0 ? p : 0, i >> 1, sp, c);
-          ri = complex<double>(v.real(), v.imag());
-        }
-        const complex<double> y = ri - acc(j);
-        arg.out[k * arg.stride + static_cast<size_t>(i) * bs + a] = typename Arg::C(y.real(), y.imag());
-      }
-    }
+    __device__ __host__ inline void operator()(int tid) { lower_tc(arg, arg.rows, tid); }
   };
 
   template <typename Arg> struct CoarseILU0DiagTC {
     const Arg &arg;
     constexpr CoarseILU0DiagTC(const Arg &arg) : arg(arg) { }
     static constexpr const char *filename() { return KERNEL_FILE; }
-
-    __device__ __host__ inline void operator()(int tid)
-    {
-      constexpr int bs = Arg::bs;
-      const CoarseILU0TCIndex<Arg> t(tid);
-      const int i = t.r;
-      CoarseILU0TCAcc acc;
-      tc_product(acc, arg.val + static_cast<size_t>(i) * bs * bs, arg.in + static_cast<size_t>(i) * bs, t, arg);
-#pragma unroll
-      for (int j = 0; j < 2; j++) {
-        const int k = 2 * t.t + j;
-        if (k < arg.nrhs) {
-          const complex<double> w = acc(j);
-          arg.out[k * arg.stride + static_cast<size_t>(i) * bs + t.a()] = typename Arg::C(w.real(), w.imag());
-        }
-      }
-    }
+    __device__ __host__ inline void operator()(int tid) { diag_tc(arg, tid); }
   };
 
   template <typename Arg> struct CoarseILU0UpperTC {
     const Arg &arg;
     constexpr CoarseILU0UpperTC(const Arg &arg) : arg(arg) { }
     static constexpr const char *filename() { return KERNEL_FILE; }
-
-    __device__ __host__ inline void operator()(int tid)
-    {
-      constexpr int bs = Arg::bs;
-      const CoarseILU0TCIndex<Arg> t(tid);
-      const int i = arg.rows[t.r];
-      CoarseILU0TCAcc acc;
-      for (int q = arg.ptr[i]; q < arg.ptr[i + 1]; q++)
-        tc_product(acc, arg.val + static_cast<size_t>(q) * bs * bs, arg.out + static_cast<size_t>(arg.col[q]) * bs, t,
-                   arg);
-
-      const int a = t.a(), sp = a / Arg::nColor, c = a - sp * Arg::nColor;
-      const int p = arg.parity[i];
-      const int l = arg.dst ? arg.dst[i] : i;
-      const bool write = l >= 0 && (arg.field_parity < 0 || p == arg.field_parity);
-#pragma unroll
-      for (int j = 0; j < 2; j++) {
-        const int k = 2 * t.t + j;
-        if (k >= arg.nrhs) continue;
-        const typename Arg::C w = arg.in[k * arg.stride + static_cast<size_t>(i) * bs + a];
-        const complex<double> zd = complex<double>(w.real(), w.imag()) - acc(j);
-        const typename Arg::C z(zd.real(), zd.imag());
-        arg.out[k * arg.stride + static_cast<size_t>(i) * bs + a] = z;
-        if (write)
-          arg.field[k](arg.field_parity < 0 ? p : 0, l >> 1, sp, c) = complex<typename Arg::real>(z.real(), z.imag());
-      }
-    }
+    __device__ __host__ inline void operator()(int tid) { upper_tc(arg, arg.rows, tid); }
   };
 
 } // namespace quda

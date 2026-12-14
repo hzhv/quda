@@ -159,6 +159,27 @@ namespace quda
         if (h.size() > 0) d.from_host(h);
       }
 
+      /**
+         Append a row-major double block to a column-major half-precision array (16-bit fixed point, as QUDA's
+         half-precision links) and its scale: the block's largest |Re| or |Im| maps to 32767, value = integer x scale
+       */
+      void push_block_half(std::vector<complex<short>> &v, std::vector<float> &scale, const cdouble *B, int bs)
+      {
+        double m = 0.0;
+        for (int k = 0; k < bs * bs; k++) m = std::max({m, std::abs(B[k].real()), std::abs(B[k].imag())});
+        const float sc = static_cast<float>(m / 32767.0);
+        scale.push_back(sc);
+        const double inv = sc > 0.0f ? 1.0 / sc : 0.0; // quantize with the stored (rounded) scale
+        auto q = [inv](double x) {
+          return static_cast<short>(std::max(-32767.0, std::min(32767.0, std::nearbyint(x * inv))));
+        };
+        for (int b = 0; b < bs; b++)
+          for (int a = 0; a < bs; a++) {
+            const cdouble z = B[a * bs + b];
+            v.push_back(complex<short>(q(z.real()), q(z.imag())));
+          }
+      }
+
       /** Append a row-major double block to a column-major single-precision array */
       void push_block(std::vector<complex<float>> &v, const cdouble *B, int bs)
       {
@@ -362,8 +383,10 @@ namespace quda
     if (meta.Location() != QUDA_CUDA_FIELD_LOCATION)
       errorQuda("coarse ILU(0) runs on the GPU only (coarsest level on the CPU)");
     if (meta.SiteSubset() != QUDA_FULL_SITE_SUBSET) errorQuda("coarse ILU(0): the meta field must be a full field");
-    if (meta.Precision() != QUDA_SINGLE_PRECISION && meta.Precision() != QUDA_DOUBLE_PRECISION)
-      errorQuda("coarse ILU(0) supports single and double precision coarse fields, not precision %d", meta.Precision());
+    if (meta.Precision() != QUDA_SINGLE_PRECISION && meta.Precision() != QUDA_DOUBLE_PRECISION
+        && meta.Precision() != QUDA_HALF_PRECISION)
+      errorQuda("coarse ILU(0) supports double, single and half precision coarse fields, not precision %d",
+                meta.Precision());
     if (!meta.isNative()) errorQuda("coarse ILU(0) needs native-order coarse fields");
     if (nSpin != 2) errorQuda("coarse ILU(0) needs Nspin = 2 coarse fields, not %d", nSpin);
     if (nColor != 24 && nColor != 32)
@@ -375,6 +398,20 @@ namespace quda
     const GaugeField &Xd = full.getX(QUDA_CUDA_FIELD_LOCATION);
     dims = Yd.X();
     nl = dims[0] * dims[1] * dims[2] * dims[3];
+
+    // the storage of the factors follows the links (half factors for a half-precision multigrid), unless overridden
+    factor_prec = Yd.Precision() < QUDA_SINGLE_PRECISION ? ilu0::FactorPrecision::half : ilu0::FactorPrecision::single;
+    if (const char *fpe = getenv("QUDA_COARSE_ILU0_FACTOR_PRECISION")) {
+      if (strcmp(fpe, "single") == 0)
+        factor_prec = ilu0::FactorPrecision::single;
+      else if (strcmp(fpe, "half") == 0)
+        factor_prec = ilu0::FactorPrecision::half;
+      else
+        errorQuda("QUDA_COARSE_ILU0_FACTOR_PRECISION=%s: single or half", fpe);
+    }
+    if (factor_prec == ilu0::FactorPrecision::half && kernel != ilu0::Kernel::tc)
+      errorQuda("coarse ILU(0): half-precision factors need the tensor-core kernel (QUDA_COARSE_ILU0_KERNEL=tc), or "
+                "QUDA_COARSE_ILU0_FACTOR_PRECISION=single");
     if (static_cast<size_t>(nl) != meta.Volume())
       errorQuda("coarse ILU(0): %d sites in the links, %lu in the fields", nl, meta.Volume());
     for (int d = 0; d < 4; d++) mdims[d] = scope == ilu0::Scope::global ? dims[d] * comm_dim(d) : dims[d];
@@ -418,25 +455,36 @@ namespace quda
     if (!F.ok) errorQuda("coarse ILU(0) factorization failed: %s", F.error.c_str());
     min_pivot = F.min_pivot;
 
-    // device copies: L below the diagonal, Ut = D^{-1} U above, D^{-1}; single precision, column-major blocks
+    // device copies: L below the diagonal, Ut = D^{-1} U above, D^{-1}; single or half precision (one scale per
+    // block), column-major blocks
     const size_t bb = static_cast<size_t>(bs) * bs;
+    const bool half = factor_prec == ilu0::FactorPrecision::half;
     std::vector<int> lp(n + 1, 0), lc, up(n + 1, 0), uc;
     std::vector<complex<float>> lv, uv, dv;
+    std::vector<complex<short>> lvh, uvh, dvh;
+    std::vector<float> ls, us, ds;
+    auto push = [&](std::vector<complex<float>> &v, std::vector<complex<short>> &vh, std::vector<float> &sc,
+                    const ilu0::cdouble *B) {
+      if (half)
+        ilu0::push_block_half(vh, sc, B, bs);
+      else
+        ilu0::push_block(v, B, bs);
+    };
     ilu0::EMat T(bs, bs);
     for (int i = 0; i < n; i++) {
       for (int q = F.LU.ptr[i]; q < F.diag[i]; q++) {
         lc.push_back(F.LU.col[q]);
-        ilu0::push_block(lv, F.LU.block(q), bs);
+        push(lv, lvh, ls, F.LU.block(q));
       }
       lp[i + 1] = static_cast<int>(lc.size());
       const ilu0::ECMap Dinv(F.dinv.data() + i * bb, bs, bs);
       for (int q = F.diag[i] + 1; q < F.LU.ptr[i + 1]; q++) {
         uc.push_back(F.LU.col[q]);
         T.noalias() = Dinv * ilu0::ECMap(F.LU.block(q), bs, bs);
-        ilu0::push_block(uv, T.data(), bs);
+        push(uv, uvh, us, T.data());
       }
       up[i + 1] = static_cast<int>(uc.size());
-      ilu0::push_block(dv, F.dinv.data() + i * bb, bs);
+      push(dv, dvh, ds, F.dinv.data() + i * bb);
     }
 
     std::vector<int> lr, ur;
@@ -453,9 +501,16 @@ namespace quda
     ilu0::upload(l_val, lv);
     ilu0::upload(u_val, uv);
     ilu0::upload(dinv, dv);
+    ilu0::upload(l_val_h, lvh);
+    ilu0::upload(u_val_h, uvh);
+    ilu0::upload(dinv_h, dvh);
+    ilu0::upload(l_scale, ls);
+    ilu0::upload(u_scale, us);
+    ilu0::upload(dinv_scale, ds);
     y.resize(static_cast<size_t>(ilu0::max_batch) * n * bs); // the batched application holds max_batch right-hand sides
     w.resize(static_cast<size_t>(ilu0::max_batch) * n * bs);
     factor_bytes = (lv.size() + uv.size() + dv.size()) * sizeof(complex<float>)
+      + (lvh.size() + uvh.size() + dvh.size()) * sizeof(complex<short>) + (ls.size() + us.size() + ds.size()) * sizeof(float)
       + (lp.size() + lc.size() + lr.size() + up.size() + uc.size() + ur.size() + parity_h.size()) * sizeof(int);
 
     if (scope == ilu0::Scope::global) {
@@ -531,9 +586,10 @@ namespace quda
     }
     logQuda(QUDA_SUMMARIZE,
             "coarse ILU(0): precisions: input fields %s, links %s, factorization double (host), factors complex"
-            " single (GPU), solves with %s sums; %.1f MB of factors; device timing %s; %s\n",
-            meta.Precision() == QUDA_DOUBLE_PRECISION ? "double" : "single",
-            Yd.Precision() == QUDA_DOUBLE_PRECISION ? "double" : "single",
+            " %s (GPU), solves with %s sums; %.1f MB of factors; device timing %s; %s\n",
+            meta.Precision() == QUDA_DOUBLE_PRECISION ? "double" : meta.Precision() == QUDA_SINGLE_PRECISION ? "single" : "half",
+            Yd.Precision() == QUDA_DOUBLE_PRECISION ? "double" : Yd.Precision() == QUDA_SINGLE_PRECISION ? "single" : "half",
+            factor_prec == ilu0::FactorPrecision::half ? "half (16-bit fixed point, one scale per block)" : "single",
             kernel == ilu0::Kernel::tc ? "double" : "single", factor_bytes / 1048576.0,
             timing ? "on (QUDA_COARSE_ILU0_TIMING=1)" : "off",
             kernel == ilu0::Kernel::split ? "split batched sweeps (8 threads per component, up to 8 right-hand sides)" :
@@ -573,6 +629,13 @@ namespace quda
     d.l_val = l_val.data();
     d.u_val = u_val.data();
     d.dinv = dinv.data();
+    d.half = factor_prec == ilu0::FactorPrecision::half;
+    d.l_val_h = l_val_h.data();
+    d.u_val_h = u_val_h.data();
+    d.dinv_h = dinv_h.data();
+    d.l_scale = l_scale.data();
+    d.u_scale = u_scale.data();
+    d.dinv_scale = dinv_scale.data();
     d.y = y.data();
     d.w = w.data();
     d.l_level_ptr = &l_level_ptr;
@@ -625,12 +688,19 @@ namespace quda
     const size_t bytes = nrhs * per * sizeof(complex<float>);
     if (send_d.size() < nrhs * per) send_d.resize(nrhs * per);
     if (recv_d.size() < P * nrhs * per) recv_d.resize(P * nrhs * per);
-    if (send_h_bytes < bytes) {
+    // GPU-aware gather: the allgather moves the device buffers directly (cray-mpich: GTL and MPICH_GPU_SUPPORT_ENABLED=1).
+    // QUDA_COARSE_ILU0_GDR=1|0 sets it for the ILU alone, so that QUDA's halo exchange keeps its default (peer-to-peer
+    // within a node); unset, it follows QUDA_ENABLE_GDR
+    static const bool gdr = [] {
+      const char *e = getenv("QUDA_COARSE_ILU0_GDR");
+      return e ? strcmp(e, "1") == 0 : comm_gdr_enabled();
+    }();
+    if (!gdr && send_h_bytes < bytes) {
       if (send_h) pool_pinned_free(send_h);
       send_h = pool_pinned_malloc(bytes);
       send_h_bytes = bytes;
     }
-    if (recv_h_bytes < P * bytes) {
+    if (!gdr && recv_h_bytes < P * bytes) {
       if (recv_h) pool_pinned_free(recv_h);
       recv_h = pool_pinned_malloc(P * bytes);
       recv_h_bytes = P * bytes;
@@ -640,19 +710,25 @@ namespace quda
     host_timer_t timer;
     if (timing) timer.start();
     ilu0::packDevice(send_d.data(), in, d, p);
-    qudaMemcpy(send_h, send_d.data(), bytes, qudaMemcpyDeviceToHost);
+    if (gdr)
+      qudaDeviceSynchronize(); // MPI reads the send buffer: the pack must be done
+    else
+      qudaMemcpy(send_h, send_d.data(), bytes, qudaMemcpyDeviceToHost);
     if (timing) {
       timer.stop();
       t_pack += timer.last();
       timer.start();
     }
-    comm_allgather(send_h, recv_h, bytes);
+    if (gdr)
+      comm_allgather(send_d.data(), recv_d.data(), bytes);
+    else
+      comm_allgather(send_h, recv_h, bytes);
     if (timing) {
       timer.stop();
       t_comm += timer.last();
       timer.start();
     }
-    qudaMemcpy(recv_d.data(), recv_h, P * bytes, qudaMemcpyHostToDevice);
+    if (!gdr) qudaMemcpy(recv_d.data(), recv_h, P * bytes, qudaMemcpyHostToDevice);
     if (timing) {
       timer.stop();
       t_h2d += timer.last();
@@ -698,7 +774,8 @@ namespace quda
       for (const ColorSpinorField *f : {static_cast<const ColorSpinorField *>(&out[i]), &in[i]}) {
         if (f->Location() != QUDA_CUDA_FIELD_LOCATION || f->SiteSubset() != subset || !f->isNative()
             || f->Volume() != volume || f->Nspin() != nSpin || f->Ncolor() != nColor
-            || (f->Precision() != QUDA_SINGLE_PRECISION && f->Precision() != QUDA_DOUBLE_PRECISION))
+            || (f->Precision() != QUDA_SINGLE_PRECISION && f->Precision() != QUDA_DOUBLE_PRECISION
+                && f->Precision() != QUDA_HALF_PRECISION))
           errorQuda("coarse ILU(0): unsupported field (location %d, subset %d, volume %lu, Nspin %d, Ncolor %d,"
                     " precision %d); expected subset %d, volume %lu, Nspin %d, Ncolor %d",
                     f->Location(), f->SiteSubset(), f->Volume(), f->Nspin(), f->Ncolor(), f->Precision(), subset,
@@ -713,7 +790,26 @@ namespace quda
     }
     {
       mg_trace::Scope t(trace_role.c_str(), nullptr); // the application time per role, with QUDA_MG_TIMING=1
-      applyPC(out, in, pc_parity, norm);
+      if (in[0].Precision() >= QUDA_SINGLE_PRECISION) {
+        applyPC(out, in, pc_parity, norm);
+      } else {
+        // half-precision coarse fields (a half-precision multigrid): apply in single precision, converting the
+        // input and the output; the kernels read and write plain single or double complex values
+        mg_trace::Range r("ilu:convert");
+        ColorSpinorParam p(in[0]);
+        p.create = QUDA_NULL_FIELD_CREATE;
+        p.setPrecision(QUDA_SINGLE_PRECISION, QUDA_SINGLE_PRECISION, true);
+        std::vector<ColorSpinorField> in_s, out_s;
+        in_s.reserve(in.size());
+        out_s.reserve(out.size());
+        for (auto i = 0u; i < in.size(); i++) {
+          in_s.emplace_back(p);
+          in_s.back().copy(in[i]);
+          out_s.emplace_back(p);
+        }
+        applyPC(out_s, in_s, pc_parity, norm);
+        for (auto i = 0u; i < out.size(); i++) out[i].copy(out_s[i]);
+      }
     }
     if (timing) {
       qudaEventRecord(stop_event, device::get_default_stream());
@@ -777,6 +873,8 @@ namespace quda
     {
       ColorSpinorParam p(meta);
       p.create = QUDA_ZERO_FIELD_CREATE;
+      // the application kernels take single or double fields (half fields are converted in operator())
+      if (p.Precision() < QUDA_SINGLE_PRECISION) p.setPrecision(QUDA_SINGLE_PRECISION, QUDA_SINGLE_PRECISION, true);
       if (subset == QUDA_PARITY_SITE_SUBSET && meta.SiteSubset() == QUDA_FULL_SITE_SUBSET) {
         p.siteSubset = QUDA_PARITY_SITE_SUBSET;
         p.x[0] /= 2;
