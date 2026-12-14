@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <eigen_helper.h>
+#include <mg_trace.h>
 
 namespace quda
 {
@@ -611,6 +612,7 @@ namespace quda
       }
     };
     if (scope == ilu0::Scope::local) {
+      mg_trace::Range t("ilu:sweeps");
       sweeps();
       return;
     }
@@ -634,6 +636,7 @@ namespace quda
       recv_h_bytes = P * bytes;
     }
 
+    auto range_gather = std::make_unique<mg_trace::Range>("ilu:gather"); // pack, D2H, allgather, H2D
     host_timer_t timer;
     if (timing) timer.start();
     ilu0::packDevice(send_d.data(), in, d, p);
@@ -654,8 +657,10 @@ namespace quda
       timer.stop();
       t_h2d += timer.last();
     }
+    range_gather.reset();
     d.recv = recv_d.data();
     d.nrhs = nrhs;
+    mg_trace::Range t("ilu:sweeps");
     sweeps();
   }
 
@@ -669,11 +674,15 @@ namespace quda
     const QudaParity parity = p == 0 ? QUDA_EVEN_PARITY : QUDA_ODD_PARITY;
     if (nrm == ilu0::Normalization::left) { // B_p X_p in
       auto tmp = getFieldTmp(out);
-      full.Clover(tmp, in, parity);
+      {
+        mg_trace::Range t("ilu:clover");
+        full.Clover(tmp, in, parity);
+      }
       solve(out, tmp, p);
     } else if (nrm == ilu0::Normalization::right) { // X_p B_p in
       auto tmp = getFieldTmp(out);
       solve(tmp, in, p);
+      mg_trace::Range t("ilu:clover");
       full.Clover(out, tmp, parity);
     } else { // B_p in
       solve(out, in, p);
@@ -702,7 +711,10 @@ namespace quda
       collect();
       qudaEventRecord(start_event, device::get_default_stream());
     }
-    applyPC(out, in, pc_parity, norm);
+    {
+      mg_trace::Scope t(trace_role.c_str(), nullptr); // the application time per role, with QUDA_MG_TIMING=1
+      applyPC(out, in, pc_parity, norm);
+    }
     if (timing) {
       qudaEventRecord(stop_event, device::get_default_stream());
       pending = true;

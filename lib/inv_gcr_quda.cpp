@@ -4,7 +4,9 @@
 
 #include <complex>
 
+#include <memory>
 #include <quda_internal.h>
+#include <mg_trace.h>
 #include <blas_quda.h>
 #include <dslash_quda.h>
 #include <invert_quda.h>
@@ -202,6 +204,7 @@ namespace quda {
 
     create(x, b);
 
+    auto range_init = std::make_unique<mg_trace::Range>("gcr:init"); // NVTX: up to the first iteration
     getProfile().TPSTART(QUDA_PROFILE_INIT);
     if (param.deflate) {
       // Construct the eigensolver and deflation space if requested.
@@ -298,6 +301,7 @@ namespace quda {
     if (pipeline > n_krylov) pipeline = n_krylov;
 
     getProfile().TPSTOP(QUDA_PROFILE_PREAMBLE);
+    range_init.reset();
     getProfile().TPSTART(QUDA_PROFILE_COMPUTE);
 
     int k = 0;
@@ -307,6 +311,7 @@ namespace quda {
     while (!convergence(r2, heavy_quark_res, stop, stop_hq) && total_iter < param.maxiter) {
 
       if (K) {
+        mg_trace::Range t("gcr:K");
 	pushVerbosity(param.verbosity_precondition);
 	(*K)(p[k], r_sloppy);
 	popVerbosity();
@@ -314,8 +319,12 @@ namespace quda {
 	//if (param.omega!=1.0) blas::axpby((1.0-param.omega), rPre, param.omega, pPre);
       }
 
-      matSloppy(Ap[k], p[k]);
+      {
+        mg_trace::Range t("gcr:mat");
+        matSloppy(Ap[k], p[k]);
+      }
 
+      auto range_ortho = std::make_unique<mg_trace::Range>("gcr:ortho"); // orthogonalization, norms, update of r
       auto get_i = [](std::vector<std::vector<ColorSpinorField>> &p, int i) {
         vector_ref<ColorSpinorField> p_i;
         p_i.reserve(p.size());
@@ -339,6 +348,7 @@ namespace quda {
       std::vector<Complex> alpha_k(b.size());
       for (auto i = 0u; i < alpha_k.size(); i++) alpha_k[i] = -alpha[i][k];
       r2 = blas::cabxpyzAxNorm(gamma_k_inv, alpha_k, Ap[k], K ? r_sloppy : p[k], K ? r_sloppy : p[k + 1]);
+      range_ortho.reset();
 
       k++;
       total_iter++;
@@ -349,6 +359,7 @@ namespace quda {
       // note that the heavy quark residual will by definition only be checked every n_krylov steps
       if (k == n_krylov || total_iter == param.maxiter || (r2[0] < stop[0] && !l2_converge)
           || sqrt(r2[0] / r2_old[0]) < param.delta) {
+        mg_trace::Range t("gcr:update"); // solution update, true residual, restart
 
         // update the solution vector
         for (auto i = 0u; i < b.size(); i++) updateSolution(x[i], alpha[i], beta[i], gamma[i], k, get_i(p, i));
@@ -408,6 +419,7 @@ namespace quda {
     }
 
     getProfile().TPSTOP(QUDA_PROFILE_COMPUTE);
+    mg_trace::Range range_final("gcr:final");
     getProfile().TPSTART(QUDA_PROFILE_EPILOGUE);
 
     if (k >= param.maxiter) warningQuda("Exceeded maximum iterations %d", param.maxiter);

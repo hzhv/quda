@@ -302,6 +302,7 @@ namespace quda
     long n_call = 0;
     std::map<int, long> rhs_per_call; ///< number of calls by number of right-hand sides
     const bool timing;
+    std::string trace_role = "ilu0"; ///< mg_trace role of the applications
     ilu0::Kernel kernel; ///< the application kernels (QUDA_COARSE_ILU0_KERNEL=perrhs|batch|split|tc, default tc on sm_80+)
     mutable double t_apply = 0.0;
     mutable double t_pack = 0.0, t_comm = 0.0, t_h2d = 0.0; ///< global scope, timing only: host time of the gather
@@ -363,6 +364,8 @@ namespace quda
     ilu0::Scope matrixScope() const { return scope; }
     /** The application kernels: one sweep per right-hand side, batched sweeps, batched split sweeps, tensor cores */
     void setKernel(ilu0::Kernel k) { kernel = k; }
+    /** The mg_trace role of the applications (default "ilu0"), e.g. c1_ilu0, s1_ilu0 */
+    void setTraceRole(const std::string &role) { trace_role = role; }
     ilu0::Kernel applyKernel() const { return kernel; }
     /** @return sites of the factors */
     int sites() const { return n; }

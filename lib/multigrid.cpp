@@ -1,6 +1,7 @@
 #include <cstring>
 
 #include <multigrid.h>
+#include <mg_trace.h>
 #include <coarse_ilu0.h>
 #include <tune_quda.h>
 #include <random_quda.h>
@@ -287,6 +288,7 @@ namespace quda
     param_level_ilu0 = new SolverParam(param);
     const bool check = param.mg_global.run_verify == QUDA_BOOLEAN_TRUE;
     level_ilu0 = new CoarseILU0(*param.matSmooth, *full, param.B[0], *param_level_ilu0, check, ilu0::Scope::local);
+    level_ilu0->setTraceRole("s" + std::to_string(param.level) + "_ilu0"); // used by the smoother (and nv<level> at setup)
     if (check) {
       const double e = level_ilu0->verifyOperator(param.B[0]);
       if (!(e <= 1e-5))
@@ -772,13 +774,14 @@ namespace quda
         const DiracMatrix &mat_ilu = coarse_matpc ? *matCoarseSmoother : *matCoarseResidual;
 
         const bool check = param.mg_global.run_verify == QUDA_BOOLEAN_TRUE;
-        sprintf(coarse_prefix, "MG level %d (%s): ", param.level + 1,
+        sprintf(coarse_prefix, "c%d MG level %d (%s): ", param.level, param.level + 1,
                 param.mg_global.location[param.level + 1] == QUDA_CUDA_FIELD_LOCATION ? "GPU" : "CPU");
         pushOutputPrefix(coarse_prefix);
         const ilu0::Scope scope = param.mg_global.coarse_solver_ilu0_global[param.level + 1] == QUDA_BOOLEAN_TRUE ?
           ilu0::Scope::global :
           ilu0::Scope::local;
         coarse_ilu0 = new CoarseILU0(mat_ilu, *full, r_coarse[0], *param_coarse_solver, check, scope);
+        coarse_ilu0->setTraceRole("c" + std::to_string(param.level) + "_ilu0");
         if (check) {
           const double e = coarse_ilu0->verifyOperator(r_coarse[0]);
           if (!(e <= 1e-5)) errorQuda("coarse ILU(0): assembled operator differs from DiracCoarse::M (%e > 1e-5)", e);
@@ -818,14 +821,14 @@ namespace quda
       } else if (coarse_matpc) {
         Solver *solver = Solver::create(*param_coarse_solver, *matCoarseSmoother, *matCoarseSmoother,
                                         *matCoarseSmoother, *matCoarseSmoother);
-        sprintf(coarse_prefix, "MG level %d (%s): ", param.level + 1,
+        sprintf(coarse_prefix, "c%d MG level %d (%s): ", param.level, param.level + 1,
                 param.mg_global.location[param.level + 1] == QUDA_CUDA_FIELD_LOCATION ? "GPU" : "CPU");
         coarse_solver
           = new PreconditionedSolver(*solver, *matCoarseSmoother->Expose(), *param_coarse_solver, coarse_prefix);
       } else {
         Solver *solver = Solver::create(*param_coarse_solver, *matCoarseResidual, *matCoarseResidual,
                                         *matCoarseResidual, *matCoarseResidual);
-        sprintf(coarse_prefix, "MG level %d (%s): ", param.level + 1,
+        sprintf(coarse_prefix, "c%d MG level %d (%s): ", param.level, param.level + 1,
                 param.mg_global.location[param.level + 1] == QUDA_CUDA_FIELD_LOCATION ? "GPU" : "CPU");
         coarse_solver
           = new PreconditionedSolver(*solver, *matCoarseResidual->Expose(), *param_coarse_solver, coarse_prefix);
@@ -1342,7 +1345,14 @@ namespace quda
       std::vector<ColorSpinorField> out(b.size()), in(b.size());
       diracSmoother->prepare(out, in, x, b, outer_solution_type);
 
-      if (presmoother) (*presmoother)(out, in);
+      char role_s[8], role_c[8];
+      snprintf(role_s, sizeof(role_s), "s%d", param.level);
+      snprintf(role_c, sizeof(role_c), "c%d", param.level);
+
+      if (presmoother) {
+        mg_trace::Scope t(role_s, prefix, param_presmooth);
+        (*presmoother)(out, in);
+      }
 
       if (!smoother_solver_uniform) diracSmoother->reconstruct(x, b, inner_solution_type);
 
@@ -1360,12 +1370,19 @@ namespace quda
                                                      r;
 
         // restrict to the coarse grid
-        transfer->R(r_coarse, residual);
+        {
+          mg_trace::Range t("mg:restrict");
+          transfer->R(r_coarse, residual);
+        }
 
-        // recurse to the next lower level
-        (*coarse_solver)(x_coarse, r_coarse);
+        // recurse to the next lower level (the coarse solver sets its own prefix, c<level>)
+        {
+          mg_trace::Scope t(role_c, nullptr, param_coarse_solver);
+          (*coarse_solver)(x_coarse, r_coarse);
+        }
 
         // prolongate back to this grid
+        mg_trace::Range range_p("mg:prolong");
         if (!presmoother) {
           transfer->P(inner_solution_type == outer_solution_type ? x : x(parity), x_coarse);
         } else { // we must sum to the presmoother solution
@@ -1378,7 +1395,10 @@ namespace quda
 
       if (!smoother_solver_uniform) diracSmoother->prepare(out, in, x, b, inner_solution_type);
 
-      if (postsmoother) (*postsmoother)(out, in);
+      if (postsmoother) {
+        mg_trace::Scope t(role_s, prefix, param_postsmooth);
+        (*postsmoother)(out, in);
+      }
 
       diracSmoother->reconstruct(x, b, outer_solution_type);
 
@@ -1386,7 +1406,12 @@ namespace quda
 
       std::vector<ColorSpinorField> out(b.size()), in(b.size());
       diracSmoother->prepare(out, in, x, b, outer_solution_type);
-      if (presmoother) (*presmoother)(out, in);
+      if (presmoother) {
+        char role_s[8];
+        snprintf(role_s, sizeof(role_s), "s%d", param.level);
+        mg_trace::Scope t(role_s, prefix, param_presmooth);
+        (*presmoother)(out, in);
+      }
       diracSmoother->reconstruct(x, b, outer_solution_type);
     }
 
@@ -1582,7 +1607,12 @@ namespace quda
 
         std::vector<ColorSpinorField> out(param.n_vec_batch), in(param.n_vec_batch);
         diracSmoother->prepare(out, in, x, b, QUDA_MAT_SOLUTION);
-        (*solve)(out, in);
+        {
+          char role_nv[8];
+          snprintf(role_nv, sizeof(role_nv), "nv%d", param.level);
+          mg_trace::Scope t(role_nv, prefix, &solverParam);
+          (*solve)(out, in);
+        }
         diracSmoother->reconstruct(x, b, QUDA_MAT_SOLUTION);
 
         if (getVerbosity() >= QUDA_VERBOSE) {

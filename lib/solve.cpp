@@ -1,4 +1,6 @@
+#include <memory>
 #include "invert_quda.h"
+#include "mg_trace.h"
 
 namespace quda
 {
@@ -224,7 +226,12 @@ namespace quda
       }
 
       Solver *solve = Solver::create(solverParam, m, mSloppy, mPre, mEig);
-      (*solve)(out, in);
+      const bool mg = param.inv_type_precondition == QUDA_MG_INVERTER;
+      {
+        std::unique_ptr<mg_trace::Scope> t(mg ? new mg_trace::Scope("l0", getOutputPrefix(), &solverParam) : nullptr);
+        (*solve)(out, in);
+      }
+      if (mg) mg_trace::report("solve");
       delete solve;
       solverParam.updateInvertParam(param);
     } else if (!norm_error_solve) {

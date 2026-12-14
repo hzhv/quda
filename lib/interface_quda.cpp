@@ -30,6 +30,7 @@
 #include <random_quda.h>
 #include <mpi_comm_handle.h>
 
+#include <mg_trace.h>
 #include <multigrid.h>
 #include <deflation.h>
 
@@ -2933,6 +2934,7 @@ void *newMultigridQuda(QudaMultigridParam *mg_param)
   pushVerbosity(mg_param->invert_param->verbosity);
 
   auto *mg = new multigrid_solver(*mg_param);
+  mg_trace::report("setup");
 
   popVerbosity();
   profilerStop(__func__);
@@ -3048,6 +3050,7 @@ void updateMultigridQuda(void *mg_, QudaMultigridParam *mg_param)
 
   profileInvert.TPSTOP(QUDA_PROFILE_PREAMBLE);
 
+  mg_trace::report("setup");
   popVerbosity();
   profilerStop(__func__);
 }

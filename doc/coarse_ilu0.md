@@ -108,6 +108,39 @@ tests/invert_test $A --mg-coarse-solver-ilu0 1 true   # ILU on
     --mg-coarse-solver-ilu0 2 true [--mg-coarse-solver-ilu0-global 2 true]
 ```
 
+## Role labels and timing of the multigrid solvers
+
+Every solver of a multigrid solve prints its lines with a role label, named as in MGProton:
+- `l0`: the outer solver;
+- `s<l>`: the smoother of level l;
+- `c<l>`: the solve of level l+1, made from level l;
+- `nv<l>`: the near-null vector solves of level l.
+
+For example: `c1 MG level 2 (GPU): GCR: 5 iterations, ...`. The labels cost nothing.
+
+**`QUDA_MG_TIMING=1`.** Every call of a role records two events on the default stream, without synchronizing. After
+the setup and after every outer solve, QUDA prints one line per role:
+
+```
+l0 QUDA MG timing (solve) #calls: 1 #its.: 8 time: 0.4280 s
+c1 QUDA MG timing (solve) #calls: 21 #its.: 61 time: 0.1024 s
+c1_ilu0 QUDA MG timing (solve) #calls: 61 #its.: 0 time: 0.0675 s
+```
+
+- **Inclusive times.** The time of `c0` contains those of `s1` and `c1`.
+- **ILU(0) applications** are roles of their own: `c<l>_ilu0` (coarsest solver) and `s<l>_ilu0` (level-l smoother;
+  at setup also the `nv<l>` solves). Host work inside a call is included. For example, the gather of the global
+  scope: the stop event is recorded after it returns.
+- **Cost and checks.** About 2% (16 A100). With the labels stripped, residual histories are bitwise unchanged. The
+  `l0` time agrees with the host-timed solve within 3%.
+
+**`QUDA_MG_KERNEL_PROFILE=1`.** After the setup and after every outer solve, QUDA saves its kernel profile (calls ×
+tuned time per kernel) of that phase alone, then resets the counts.
+- **Files.** `$QUDA_RESOURCE_PATH/<QUDA_PROFILE_OUTPUT_BASE>_<n>.tsv`, with n = 0 for the setup and 1, 2, ... for the
+  solves.
+- **Separate paths.** Give every run its own `QUDA_RESOURCE_PATH`, or the runs overwrite each other's files.
+- **Check.** On 1 A100, the per-solve kernel totals agree with Nsight Systems within 3%.
+
 ## Reproducing the results
 
 **Two-level MG** (the invert_test command above, 1 A100). The same seeds and the same MG setup in both runs; the iteration counts are reproducible.
